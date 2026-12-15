@@ -68,6 +68,28 @@ explains how to match a report, source commit, image and kernel ELF.
 | --- | --- |
 | v0.1.0 · `480bae3ccfe26524` | The hardware report worked. The shell panicked on the clear FADT keyboard flag before sending any keyboard commands. Timer setup comes later, so zero ticks was expected. |
 | **v0.1.1-b0003** · `60a64608ca81b4e5` | The owner reported a successful USB boot and success with everything they tried. This is the working baseline, tagged at `1bc8cdf` in the original local history. The owner did not itemize the commands or interrupt mode tested. |
+| **v0.1.5-b0022** · `b6edff57a104614f` | The December 15, 2026 USB test reached the hardware report and interactive shell. The owner confirmed a successful reboot. Shutdown returned to the prompt. |
+
+**Owner feedback on b0022.** Editing files, creating directories and
+removing items worked in a brief trial. The owner especially liked the
+large, easy-to-read type and the overall appearance, and noticed no lag
+or flicker. Preserve the current 32-pixel Noto Sans Mono default at
+1920×1080 and the responsive feel of typing. This was a first impression,
+with no timing measurements or exhaustive editor and filesystem tests.
+
+**What the photos confirmed on b0022**
+
+- The shell reported xAPIC and I/O APIC routing and acknowledged keyboard
+  scanning even though the FADT did not advertise the i8042.
+- `date` printed `Tue 2026-12-15  21:46:00`. The clock's time zone is unknown.
+- `memory` showed 158 ranges and a 64 MiB heap. `protect` passed, including
+  both guards on all six stacks and the heap. `stress 256` verified and
+  released 1 MiB. The free frame count returned to 4,075,809.
+- `disk` reported RAM-only files and listed the internal NVMe controller
+  as left alone.
+- `shutdown` printed `No ACPI power-off: \_S5 element is not a constant.`
+  Discovery had already rejected the firmware data. The command returned
+  before confirmation or any power-off register writes.
 
 The first report showed 1920×1080 video at 7680 bytes per row, 15,987 MiB
 usable RAM at handoff, eight enabled logical processors and one running.
@@ -205,8 +227,8 @@ reports and both USB diagnostics still halt with the screen visible.
 QEMU covers the ACPI register on q35 (I/O 0xCF9) and the i8042 pulse on
 q35 and i440fx. QEMU's i440fx FADT has no reset register, which exercises
 the unsupported case. OVMF does not boot with `acpi=off` on either machine,
-so platforms without ACPI tables are covered only by host tests. The Dell has not run this code. On hardware, the
-firmware chooses the next boot device. A one-time boot selection may not
+so platforms without ACPI tables are covered only by host tests. The owner confirmed that b0022 restarted the Dell. The exact reset
+path was not recorded. On hardware, the firmware chooses the next boot device. A one-time boot selection may not
 persist after the restart.
 
 ## Power off
@@ -254,8 +276,15 @@ report the failure with the RAM files intact.
 RealOS cannot run `_PTS` or other AML, and it leaves general-purpose
 events alone. The SCI is never routed. A stray interrupt on an unmasked
 vector is still a fatal report. QEMU ignores these differences. Physical
-firmware may not, so treat the Dell as untested until a hardware session.
-Its hardware check shows the PM1a port and sleep type for a photo first.
+firmware may behave differently. The Dell has yet to reach the S5 writes.
+
+**Open issue from b0022.** The integer reader also emits the `\_S5`
+error for an unrelated `OperationRegion` offset or length. A host replay
+of a recompiled [Latitude 5521 DSDT](https://github.com/linuxhw/ACPI/tree/d6d30c6ef6f45506567f25a302c64f009d8f5f4e/Notebook/Dell/Latitude/Latitude%205521)
+produced the same message. That related model uses named region operands.
+The failing term on the 5520 is still unknown. Next, distinguish region
+operands from sleep package elements and report the DSDT offset. Keep
+rejecting ambiguous sleep types.
 
 QEMU covers q35 (ICH9, 64-bit register blocks) and i440fx (PIIX4, a
 revision 1 FADT with 32-bit blocks). OVMF hands off in ACPI mode. The

@@ -1,6 +1,6 @@
 # RealOS roadmap
 
-**Next task — finish v0.2.0 with editor polish.**
+**Next task — diagnose the Dell shutdown error from v0.1.5-b0022.**
 
 The goal for **v0.2.0** is to write a note, turn off the virtual machine,
 start it again and read the same note. That now works in QEMU. Step 7
@@ -12,13 +12,13 @@ The [Dell baseline](DESIGN.md#hardware-record) is `v0.1.1-b0003`.
 RealOS boots to an interactive shell in QEMU. The owner has confirmed a
 successful physical USB boot on the Latitude 5520. The [README](../README.md)
 lists the commands that work today. `reboot` [restarts](DESIGN.md#restart)
-and `shutdown` [powers off](DESIGN.md#power-off) after a confirmation.
+the Dell. In QEMU, `shutdown` [powers off](DESIGN.md#power-off) after confirmation.
 `date` reads the [firmware clock](DESIGN.md#date-and-time). Documents of up
 to 1 MiB live on the [kernel heap](DESIGN.md#kernel-heap), in
 [directories](DESIGN.md#directories-and-paths) navigated with paths. In
 QEMU, a virtual NVMe [data disk](DESIGN.md#data-disk) keeps them across a
-power-off. On the Dell, files stay in RAM for one boot. All of these pass
-in QEMU and none has run on the Dell. There is no user process yet. USB
+power-off. On the Dell, files stay in RAM for one boot. The [hardware record](DESIGN.md#hardware-record) covers the partial Dell test.
+There is no user process yet. USB
 boot uses UEFI and Limine. Native USB storage is a separate future driver
 project.
 
@@ -42,50 +42,30 @@ this is already in place and tested in QEMU:
 
 **What remains**
 
-1. Review the editor's messages and keys with the owner after the next Dell
-   session, and fix anything that reads poorly on the real panel.
+1. The owner liked the current size and appearance and reported that basic
+   editing worked. Preserve those defaults. A detailed review of save
+   messages, key hints and unsaved changes remains open.
 2. Run the [existing checks](../AGENTS.md#verify-the-change), then mark
    the release **v0.2.0** and deliver a numbered USB build.
 
 ## Pending hardware session
 
-`v0.1.5-b0022` supersedes `v0.1.4-b0021` for the next test. It includes the
-power commands, clock, kernel heap, directories, fixes for long commands
-and firmware data, and the QEMU data disk. On the Dell, files still stay
-in RAM. Use the numbered USB image and keep its ELF. Record each result
-with the image number and kernel ID in the
-[hardware record](DESIGN.md#hardware-record).
-
-Displayed kernel ID `b6edff57a104614f`. This build passed all host tests,
-formatting, Clippy and the QEMU smoke, crash and USB suites, including the
-cold-boot test. The Dell test is still pending.
-
-1. Boot the **hardware check** and photograph it. The `Reset`, `Power off`
-   and `Clock` lines show the firmware data the new commands use.
-2. Choose **RealOS shell** and run `date`. Compare it with a phone and note
-   whether the clock holds local time or UTC. Run `memory` and `protect`
-   and photograph the `Kernel heap` lines. Try `mkdir notes`, `cd notes`,
-   `edit` and `ls`. Try opening a file by path from another directory
-   and confirm that an unsaved change is visible in the title. Run `disk`
-   and photograph it. It should say `No data disk` and list the internal
-   SSD's controller, `144d:a809`, as left alone.
-3. Run `reboot` and press Y. Note whether the laptop restarts and which
-   device it boots next. If the shell reports a failure, photograph it,
-   then try `reboot i8042`.
-4. Boot the shell again and run `acpi`. If `Power off` reports unsupported
-   firmware, photograph the message. Otherwise run `shutdown` and press Y.
-   Check that the power light and fan turn off. Photograph any failure
-   message. If the laptop hangs, hold the power button until it turns off.
+The owner tested `v0.1.5-b0022` on the Latitude 5520. See the
+[recorded results](DESIGN.md#hardware-record). The outstanding failure is
+[ACPI power-off](DESIGN.md#power-off). Locate the failing AML term before
+requesting another physical test. On the next numbered build, capture
+the `Power off` line from `acpi` and any `shutdown` error. If the command
+reaches confirmation, verify that the fan and power light turn off.
 
 ## Remaining v0.2.0 work
 
 | Step | What the owner can try | Evidence of completion |
 | --- | --- | --- |
-| 1. Restart | **Done in QEMU.** `reboot` starts a fresh session. | The smoke test restarts four times through the ACPI register and the i8042 and refuses ACPI without a reset register. The Dell still needs a physical test. |
-| 2. Shutdown | **Done in QEMU.** `shutdown` powers off through ACPI S5. | The smoke test powers off q35 and i440fx from firmware ACPI mode and from legacy mode and checks the guest `SHUTDOWN` event. Host tests cover unsupported and malformed firmware data. The Dell still needs a physical test. |
-| 3. Date and time | **Done in QEMU.** `date` reads the CMOS clock. | Host tests cover BCD and binary, 12-hour mode, leap days, the century window and invalid fields. QEMU reads a clock started before a leap-day midnight and compares its progress with `uptime`. The Dell still needs a physical test. |
-| 4. Heap | **Done in QEMU.** Notes grow to 1 MiB on the kernel heap. | Host tests cover alignment, exhaustion, reuse, in-place resizing, random operations and failed growth or saves that keep the text. QEMU saves, reopens and frees a 4,590-byte note, and the crash tests hit the heap guard and a failed allocation. The Dell still needs a physical test. |
-| 5. Files and directories | **Done in QEMU.** `mkdir`, `cd` and `pwd`, and paths for `edit`, `ls`, `cat` and `rm`. | Host tests cover path parsing, name conflicts, removal rules, the entry and depth caps, a canceled edit and exhaustion that leaves the tree intact. QEMU edits a file by path from another directory, checks the refusals and the restart warning's file count, then removes everything. The Dell still needs a physical test. |
+| 1. Restart | **Done in QEMU.** `reboot` starts a fresh session. | The smoke test restarts four times through the ACPI register and the i8042 and refuses ACPI without a reset register. The owner confirmed reboot on the Dell. |
+| 2. Shutdown | **Done in QEMU.** `shutdown` powers off through ACPI S5. | The smoke test powers off q35 and i440fx from firmware ACPI mode and from legacy mode and checks the guest `SHUTDOWN` event. Host tests cover unsupported and malformed firmware data. The Dell returned to the shell with an AML error before power-off. |
+| 3. Date and time | **Done in QEMU.** `date` reads the CMOS clock. | Host tests cover BCD and binary, 12-hour mode, leap days, the century window and invalid fields. QEMU reads a clock started before a leap-day midnight and compares its progress with `uptime`. The Dell displayed a timestamp. Its time zone remains unknown. |
+| 4. Heap | **Done in QEMU.** Notes grow to 1 MiB on the kernel heap. | Host tests cover alignment, exhaustion, reuse, in-place resizing, random operations and failed growth or saves that keep the text. QEMU saves, reopens and frees a 4,590-byte note, and the crash tests hit the heap guard and a failed allocation. The Dell passed guard checks and a 256-frame test. Large notes remain untested there. |
+| 5. Files and directories | **Done in QEMU.** `mkdir`, `cd` and `pwd`, and paths for `edit`, `ls`, `cat` and `rm`. | Host tests cover path parsing, name conflicts, removal rules, the entry and depth caps, a canceled edit and exhaustion that leaves the tree intact. QEMU edits a file by path from another directory, checks the refusals and the restart warning's file count, then removes everything. Basic editing, directory creation and removal worked on the Dell in a brief trial. |
 | 6. Persistence | **Done in QEMU.** `make disk-run`, then `format`, save a note, `shutdown` and read it after the next boot. | Host tests cut power at every write and flush of a save and cover damaged, foreign, tiny and full disks. The cold-boot test below passes in separate QEMU processes, with injected write errors and damaged saves. Only QEMU's NVMe controller is driven. The Dell's SSD stays untouched. |
 | 7. Editor polish | See the active path, storage type, unsaved state and save result. | Reopen the saved file, revise it and discard a later edit. A failed save keeps the editable draft. |
 

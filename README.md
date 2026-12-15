@@ -4,20 +4,16 @@ RealOS is a hobby OS written in Rust for x86-64 UEFI computers.
 The shell opens in a clean text console.
 Type `sky` to see the mountain observatory or `flight` to fly through the stars.
 
-**Working Dell build — `v0.1.1-b0003`.** The owner booted RealOS from USB
-on a Latitude 5520 and reported that everything they tried worked. The
-[hardware record](docs/DESIGN.md#hardware-record) separates that report
-from the automated QEMU tests.
-
-**Next Dell test — `v0.1.5-b0022`.** This build includes `reboot`, `shutdown`,
-`date`, larger notes and directories, with fixes for long commands and
-firmware handling. Its QEMU data disk leaves the Dell's SSD alone. These
-changes have only been tested in QEMU and on the development host. See the
-[hardware session](docs/ROADMAP.md#pending-hardware-session) checklist.
+**Latest Dell test — `v0.1.5-b0022`.** The Latitude 5520 booted from USB.
+The owner reported responsive typing, comfortable text, successful basic
+file edits and directory operations, and a working reboot. **Shutdown
+remains open.** RealOS reported an ACPI error and returned to the shell.
+See the [hardware record](docs/DESIGN.md#hardware-record) and the
+[next hardware check](docs/ROADMAP.md#pending-hardware-session).
 
 On the Dell, the shell, editor and files run entirely in RAM. **Files last
 for one boot.** In QEMU, `make disk-run` adds a virtual NVMe data disk, and
-saved notes survive a power-off. `reboot` and `shutdown` end the session
+saved notes survive a power-off. In QEMU, `reboot` and `shutdown` end the session
 after asking, and `date` reads the firmware clock. Notes can grow to 1 MiB
 on the kernel heap and live in directories. The [v0.2.0 plan](docs/ROADMAP.md)
 continues with editor polish.

@@ -1,0 +1,879 @@
+#!/usr/bin/env python3
+"""Drive the emulated keyboard and inspect both VGA pixels and guest serial output."""
+
+import hashlib
+import json
+import os
+import re
+import struct
+import subprocess
+import tempfile
+import time
+from datetime import datetime, timedelta
+from pathlib import Path
+
+TARGET = Path("target").resolve()
+LOG = TARGET / "serial.log"
+
+
+class Machine:
+    # QEMU exits on a guest reset unless the test expects one.
+    def __init__(self, image=TARGET / "realos.img", log=LOG, *, machine="q35",
+                 reboot=False, qemu_args=(), **options):
+        self.serial = log
+        self.serial.unlink(missing_ok=True)
+        self.events = []
+        self.process = subprocess.Popen(
+            ["scripts/qemu", "-display", "none", "-serial", f"file:{self.serial}", "-qmp", "stdio",
+             *([] if reboot else ["-no-reboot"]), *qemu_args],
+            env={**os.environ, "REALOS_DISK": "", "REALOS_CREATE_DISK": "0",
+                 "REALOS_IMAGE": str(image), "REALOS_MACHINE": machine, **options},
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+        )
+        self.read()
+        self.do("qmp_capabilities")
+
+    def read(self):
+        line = self.process.stdout.readline()
+        if not line:
+            raise RuntimeError(f"QEMU stopped. See {self.serial}")
+        return json.loads(line)
+
+    def do(self, name, **args):
+        print(json.dumps({"execute": name, "arguments": args}),
+              file=self.process.stdin, flush=True)
+        while True:
+            result = self.read()
+            if "event" in result:
+                self.events.append(result)
+            else:
+                if "error" in result:
+                    raise RuntimeError(result)
+                return result["return"]
+
+    def drain(self, timeout=15):
+        """Wait for QEMU to exit and record the events it sent first."""
+        self.process.wait(timeout=timeout)
+        for line in self.process.stdout:
+            message = json.loads(line)
+            if "event" in message:
+                self.events.append(message)
+
+    def guest_events(self, name):
+        """Count events of this kind that the guest itself requested."""
+        self.do("query-status")
+        return sum(e["event"] == name and e.get("data", {}).get("guest") is True
+                   for e in self.events)
+
+    def log(self):
+        return self.serial.read_text(errors="replace") if self.serial.exists() else ""
+
+    def until(self, token, offset=0, timeout=4):
+        end = time.monotonic() + timeout
+        while time.monotonic() < end:
+            s = self.log()
+            if "REALOS HALTED" in s or self.process.poll() is not None:
+                break
+            if token in s[offset:]:
+                return
+            time.sleep(.03)
+        raise RuntimeError(f"Missing {token!r}. Serial log:\n{self.log()}")
+
+    def key(self, *codes):
+        keys = [{"type": "qcode", "data": code} for code in codes]
+        self.do("send-key", keys=keys, **{"hold-time": 12})
+        time.sleep(.028)
+
+    def type(self, s):
+        for k in s:
+            if k.isupper():
+                self.key("shift", k.lower())
+            else:
+                self.key({" ": "spc", "\n": "ret", "\b": "backspace", ".": "dot",
+                          "/": "slash", ",": "comma"}.get(k, k))
+
+    def type_fast(self, text, batch=4):
+        """Inject lowercase text a few keys per QMP call. QEMU's PS/2 queue
+        holds 16 bytes and each key needs two. Pause after each line so the
+        guest can scroll the editor before the next one arrives."""
+        assert re.fullmatch(r"[a-z0-9 ./\n]*", text), "type_fast has no Shift"
+        for line in text.splitlines(keepends=True):
+            for i in range(0, len(line), batch):
+                events = [
+                    {"type": "key", "data": {"down": down, "key": {
+                        "type": "qcode", "data": {" ": "spc", "\n": "ret", ".": "dot", "/": "slash"}.get(k, k)}}}
+                    for k in line[i:i + batch] for down in (True, False)
+                ]
+                self.do("input-send-event", events=events)
+                time.sleep(.008)
+            time.sleep(.06)
+
+    def command(self, line, expected=None):
+        offset = len(self.log())
+        self.type(line + "\n")
+        self.until(expected or f"$ {line}\n", offset)
+
+    def pixels(self, name=None):
+        # PPM gives us a dependency-free pixel comparison, independent of PNG
+        # metadata. Save selected frames for visual inspection as well.
+        time.sleep(.12)
+        path = TARGET / "screen.ppm"
+        self.do("screendump", filename=str(path), format="ppm")
+        header, size, depth, rgb = path.read_bytes().split(b"\n", 3)
+        assert header == b"P6" and depth == b"255"
+        width, height = map(int, size.split())
+        assert len(rgb) == width * height * 3
+        if name:
+            self.do("screendump", filename=str(TARGET / f"{name}.png"), format="png")
+        banner = width * min(width * 112 // 512, height * 2 // 5) * 3
+        return rgb[:banner], rgb[banner:]
+
+    def close(self):
+        if self.process.poll() is None:
+            self.do("quit")
+        self.process.wait(timeout=5)
+
+
+def files(vm):
+    vm.command("ls", "No files. Try edit notes.txt")
+    vm.command("edit", "Editor opened")
+    blank = vm.pixels()
+    note = "Field notes\n\nThe stars move faster when I press Space.\nNext stop is the Dell."
+    vm.type(note)
+    assert vm.pixels("editor") != blank
+    vm.key("ctrl", "s")
+    vm.until(f"Saved {len(note)} bytes in RAM")
+    vm.pixels("saved")
+    vm.key("esc")
+    vm.until("Editor closed")
+    vm.command("ls", f"{len(note)} bytes")
+    vm.command("cat notes.txt", note + "\n")
+    vm.command("edit notes.txt", "Editor opened")
+    vm.type("discard")
+    vm.key("esc")
+    vm.until("Confirm discard")
+    vm.pixels("discard")
+    offset = len(vm.log())
+    vm.key("esc")
+    vm.until("Editor closed", offset)
+    vm.command("cat notes.txt", "$ cat notes.txt\n" + note + "\n")
+    vm.command("edit notes.txt", "Editor opened")
+    vm.key("end")
+    vm.type(" 2")
+    vm.key("ctrl", "s")
+    vm.until(f"Saved {len(note)+2} bytes in RAM")
+    offset = len(vm.log())
+    vm.key("esc")
+    vm.until("Editor closed", offset)
+    vm.command("cat notes.txt", note.replace("notes", "notes 2") + "\n")
+    vm.command("edit scroll.txt", "Editor opened")
+    # Exercise both viewport axes and check that navigation does not edit.
+    long_text = "a"*124 + "\n"*34 + "end"
+    vm.type(long_text)
+    vm.key("home")
+    vm.key("up")
+    vm.key("ctrl", "s")
+    vm.until(f"Saved {len(long_text)} bytes in RAM")
+    offset = len(vm.log())
+    vm.key("esc")
+    vm.until("Editor closed", offset)
+    vm.command("cat scroll.txt", long_text + "\n")
+    vm.command("rm notes.txt", "Removed from RAM.")
+    vm.command("cat notes.txt", "No such file or directory.")
+    print("Create, save, reopen, discard, update and remove passed", flush=True)
+
+    # A document larger than the old 4 KiB limit lives on the kernel heap.
+    before = heap_used(vm)
+    long_note = "".join(f"line {i:03} of a long field note about the night sky.\n"
+                        for i in range(1, 91))
+    assert len(long_note) > 4096
+    vm.command("edit long.txt", "Editor opened")
+    vm.type_fast(long_note)
+    vm.key("ctrl", "s")
+    vm.pixels("long-note")
+    vm.until(f"Saved {len(long_note)} bytes in RAM", timeout=20)
+    offset = len(vm.log())
+    vm.key("esc")
+    vm.until("Editor closed", offset)
+    vm.command("about", "Keyboard queue overflows: 0")
+    vm.command("ls", f"{'long.txt':<26} {len(long_note):>7} bytes")
+    vm.command("edit long.txt", "Editor opened")
+    offset = len(vm.log())
+    vm.key("esc")
+    vm.until("Editor closed", offset)
+    vm.command("cat long.txt", "$ cat long.txt\n" + long_note)
+    saved = heap_used(vm)
+    assert saved >= before + len(long_note) // 1024, (before, saved)
+    vm.command("stress 256", "Verified and released 256 frames")
+    vm.command("rm long.txt", "Removed from RAM.")
+    assert heap_used(vm) == before, "removing the file did not free its heap block"
+    print(f"Long note of {len(long_note)} bytes saved, reopened and freed on the heap", flush=True)
+
+
+def directories(vm):
+    """Nested directories, paths from elsewhere, refusals and cleanup."""
+    # A path wider than the screen must leave the title's dirty indicator
+    # visible. Compare just the heading, excluding document and footer.
+    vm.command("display", "Console cell")
+    width = int(re.search(r"display (\d+)x", vm.log())[1])
+    cell = int(re.search(r"Console cell \d+ x (\d+) pixels", vm.log())[1])
+    heading = width * 2 * cell * 3
+    offset = len(vm.log())
+    vm.type_fast("edit " + "./" * 110 + "test.txt\n")
+    vm.until("Editor opened", offset)
+    clean_title = vm.pixels()[0][:heading]
+    vm.type("xy")
+    assert vm.pixels()[0][:heading] != clean_title, "long path hid the unsaved marker"
+    vm.key("ctrl", "s")
+    vm.until("Saved 2 bytes in RAM", offset)
+    assert vm.pixels()[0][:heading] == clean_title
+    vm.key("esc")
+    vm.until("Editor closed", offset)
+    vm.command("rm test.txt", "Removed from RAM.")
+    vm.command("pwd", "$ pwd\n/\n")
+    vm.command("mkdir notes", "Directory created in RAM.")
+    vm.command("mkdir notes", "That name is already in use.")
+    vm.command("mkdir notes/2026", "Directory created in RAM.")
+    vm.command("mkdir a/b", "No such file or directory.")
+    vm.command("cd notes/2026")
+    vm.command("pwd", "$ pwd\n/notes/2026\n")
+    vm.pixels("directory-prompt")
+    entry = "First night in a directory."
+    vm.command("edit day1.txt", "Editor opened")
+    vm.type(entry)
+    vm.key("ctrl", "s")
+    vm.until(f"Saved {len(entry)} bytes in RAM")
+    offset = len(vm.log())
+    vm.key("esc")
+    vm.until("Editor closed", offset)
+    vm.command("cd")
+    vm.command("ls notes", "$ ls notes\n/notes    in RAM, lost on reboot\n2026/\n")
+    vm.command("cat notes/2026/day1.txt", entry + "\n")
+    vm.command("cd notes")
+    vm.command("cat ../notes/./2026/day1.txt", entry + "\n")
+    # Edit by path from another directory, then read it from its own.
+    vm.command("edit 2026/day1.txt", "Editor opened")
+    vm.key("end")
+    vm.type(" Clear sky.")
+    vm.key("ctrl", "s")
+    vm.until(f"Saved {len(entry) + 11} bytes in RAM")
+    offset = len(vm.log())
+    vm.key("esc")
+    vm.until("Editor closed", offset)
+    vm.command("cd 2026/day1.txt", "Not a directory.")
+    vm.command("cd nowhere", "No such file or directory.")
+    vm.command("rm 2026", "Directory not empty.")
+    # Files in directories count toward the restart warning.
+    vm.command("reboot", "Restart RealOS?  2 files in RAM will be lost.\n")
+    vm.key("n")
+    vm.until("Restart canceled.")
+    # A canceled edit creates nothing.
+    vm.command("edit draft.txt", "Editor opened")
+    vm.type("never saved")
+    vm.key("esc")
+    vm.until("Confirm discard")
+    offset = len(vm.log())
+    vm.key("esc")
+    vm.until("Editor closed", offset)
+    offset = len(vm.log())
+    vm.command("ls", "/notes    in RAM, lost on reboot\n2026/\n")
+    vm.command("cd 2026")
+    assert "draft.txt" not in vm.log()[offset:], vm.log()[offset:]
+    vm.command("cat day1.txt", entry + " Clear sky.\n")
+    vm.command("rm .", "You are in that directory.")
+    vm.command("rm day1.txt", "Removed from RAM.")
+    vm.command("cd ..")
+    vm.command("rm 2026", "Removed from RAM.")
+    vm.command("cd /")
+    vm.command("rm notes", "Removed from RAM.")
+    offset = len(vm.log())
+    vm.command("ls", "/    in RAM, lost on reboot\n")
+    vm.command("echo listed", "\nlisted\n")
+    assert "notes/" not in vm.log()[offset:], vm.log()[offset:]
+    print("Directories, paths, refusals, file count and cleanup passed", flush=True)
+
+
+def heap_used(vm):
+    offset = len(vm.log())
+    vm.command("memory", "MiB reserved")
+    return int(re.findall(r"Kernel heap +(\d+) KiB used", vm.log()[offset:])[-1])
+
+
+def frame_use(text):
+    """Free, managed and heap frames from the last memory status in text."""
+    free, managed = map(int, re.findall(r"4 KiB frames +(\d+) free / (\d+) managed", text)[-1])
+    heap = int(re.findall(r"Kernel heap +\d+ KiB used / (\d+) MiB reserved", text)[-1])
+    return free, managed, heap * 256
+
+
+def protections(vm):
+    offset = len(vm.log())
+    vm.command("protect", "Kernel protection checks passed.")
+    report = vm.log()[offset:]
+    assert report.count("Both guards unmapped") == 7, report
+    new = re.search(r"Page tables +(\d+) frames +CR3 (0x[0-9a-f]+)", report)
+    switch = re.search(r"replacing (0x[0-9a-f]+) with (0x[0-9a-f]+)", vm.log())
+    assert switch[1] != switch[2] == new[2], (switch, new)
+    return int(new[1])
+
+
+def test(vm):
+    vm.until("ready\n", timeout=30)
+    welcome = vm.pixels("welcome")
+    assert welcome[0].startswith(bytes.fromhex("0e1021") * 640), "landscape visible at boot"
+    assert bytes.fromhex("72edcf") in b"".join(welcome), "prompt missing"
+    vm.type("x")
+    assert vm.pixels() != welcome, "character invisible before Enter"
+    vm.key("backspace")
+    assert vm.pixels() == welcome, "Backspace left stale pixels"
+    print("UEFI boot, live prompt and Backspace passed", flush=True)
+
+    vm.command("echo hellp\bo", "$ echo hello\nhello\n")
+    vm.type("echo ac")
+    vm.key("left")
+    vm.type("b\n")
+    vm.until("$ echo abc\nabc\n")
+    vm.key("up")
+    vm.key("end")
+    vm.type("d\n")
+    vm.until("$ echo abcd\nabcd\n")
+    vm.command("")
+    vm.command("oops", "Unknown command. Try help.")
+    vm.command("clear")
+    clean = vm.pixels()
+    assert bytes.fromhex("72edcf") in clean[0], "prompt did not reclaim top rows"
+    vm.command("uptime", "Uptime:")
+    time.sleep(1.1)
+    vm.command("uptime", "Uptime:")
+    times = re.findall(r"Uptime: (\d+)h (\d+)m (\d+)s", vm.log())
+    assert len(times) == 2 and times[1] > times[0], times
+    vm.command("help", "Show these commands")
+    assert vm.pixels("help") != clean
+    print("Line editing, history, error recovery, help and timer passed", flush=True)
+
+    vm.command("clear")
+    vm.command("dmesg", "[11] Interactive shell")
+    vm.command("disk", "No data disk. Files stay in RAM.")
+    vm.command("cpu", "CPUID flags  SSE2")
+    vm.command("display", "Console cell")
+    vm.pixels("hardware")
+    vm.command("clear")
+    tables = protections(vm)
+    vm.pixels("protection")
+    offset = len(vm.log())
+    vm.command("memory", "MiB reserved")
+    for n in [1, 64, 256]:
+        vm.command(f"stress {n}", f"Verified and released {n} frames")
+    vm.command("stress 257", "Choose 1 to 256")
+    counts = re.findall(r"4 KiB frames +([0-9]+) free / ([0-9]+) managed", vm.log()[offset:])
+    assert len(counts) == 4 and len(set(counts)) == 1, counts
+    free, managed, heap = frame_use(vm.log()[offset:])
+    assert managed - free == tables + heap and heap >= 256, (counts, tables, heap)
+    assert "[irq] timer verified" in vm.log()
+    vm.command("clear")
+    vm.command("acpi", " + I/O APIC")
+    for route in ("Timer        GSI 2 ", "Keyboard     GSI 1 "):
+        assert route in vm.log()[offset:], vm.log()
+    vm.command("stress", "Verified and released 64 frames")
+    vm.pixels("platform")
+    print("Scratch frame contents, free counts and APIC routing passed", flush=True)
+    vm.command("memmap", "Physical memory    page 1/")
+    vm.command("memmap 2", "Physical memory    page 2/")
+    vm.command("memmap 0", "Choose a memmap page")
+    vm.command("keytest", "Keyboard test ")
+    vm.type("a")
+    vm.until("0x1e    down    a")
+    vm.until("0x9e    up")
+    vm.key("esc")
+    vm.until("Keyboard test ended.")
+    print("Firmware, CPU, display, memory map and key events passed", flush=True)
+
+    vm.command("sky", "\nDusk\n")
+    day = vm.pixels("dusk")[0]
+    vm.command("sky", "\nNight\n")
+    night = vm.pixels("night")[0]
+    vm.command("sky dawn", "\nDawn\n")
+    dawn = vm.pixels("dawn")[0]
+    assert len({night, day, dawn}) == 3
+    vm.command("sky dusk", "\nDusk\n")
+    assert day == vm.pixels()[0]
+    vm.command("flight", "flight started")
+    frame = vm.pixels("flight")
+    vm.key("right")
+    vm.key("up")
+    vm.key("spc")
+    assert vm.pixels("boost") != frame, "animation stalled"
+    vm.key("esc")
+    vm.until("flight landed")
+    assert vm.pixels()[0] == day, "landscape did not return"
+    vm.command("sky off")
+    assert vm.pixels("hidden")[0].startswith(bytes.fromhex("0e1021") * 640)
+    vm.command("clear")
+    assert vm.pixels() == clean, "switching off left stale pixels"
+    vm.command("flight", "flight started")
+    offset = len(vm.log())
+    vm.key("esc")
+    vm.until("flight landed", offset)
+    vm.command("clear")
+    assert vm.pixels() == clean, "flight brought back a hidden landscape"
+    print("Optional landscape, all skies and both flight return modes passed", flush=True)
+
+    # Cross row and IRQ ring boundaries, then fill the screen several times.
+    vm.command("echo " + "z"*195, "\n" + "z"*195 + "\n")
+    # Truncating this at 431 characters would remove a different entry.
+    vm.command("mkdir a", "Directory created in RAM.")
+    vm.type_fast("rm " + " "*427 + "ab\n")
+    vm.until("Line too long. Command canceled.")
+    vm.command("ls a", "/a    in RAM, lost on reboot\n")
+    vm.command("rm a", "Removed from RAM.")
+    for _ in range(4):
+        vm.command("help", "Show these commands")
+    vm.command("about", "Keyboard queue overflows: 0")
+    vm.command("echo still here", "\nstill here\n")
+    vm.pixels("scroll")
+    vm.command("sky night", "\nNight\n")
+    assert vm.pixels()[0] == night, "landscape missing after scrolling"
+    vm.command("echo " + "w"*185, "\n" + "w"*185 + "\n")
+    vm.command("sky off")
+    assert vm.pixels()[0] != night
+    vm.key("ctrl", "l")
+    assert vm.pixels() == clean, "Ctrl+L failed to restore the empty console"
+    vm.command("echo done", "\ndone\n")
+    files(vm)
+    directories(vm)
+    print("Long input, scrolling, clear and continued typing passed", flush=True)
+
+
+VERSION = (TARGET / "realos.img").resolve().stem.removeprefix("RealOS-v")
+
+
+def fresh_start(vm, command, method):
+    """Confirm a restart and require a complete second kernel startup."""
+    resets = vm.guest_events("RESET")
+    offset = len(vm.log())
+    vm.command(command, "Press Y to continue.")
+    vm.key("y")
+    vm.until(f"Restarting via {method}", offset)
+    vm.until("[boot] Framebuffer setup", offset, timeout=30)
+    start = vm.log().index("[boot] Framebuffer setup", offset)
+    vm.until("ready\n", start, timeout=30)
+    attempt = vm.log()[offset:start]
+    assert "Still running" not in attempt and attempt.count("Restarting via") == 1, attempt
+    assert f"RealOS {VERSION}\n" in vm.log()[offset:], "new kernel has a different build"
+    assert vm.guest_events("RESET") == resets + 1, vm.events
+    # The second session starts with empty RAM files and a working shell.
+    vm.command("ls", "No files. Try edit notes.txt")
+    vm.command("echo fresh", "$ echo fresh\nfresh\n")
+
+
+def restart():
+    vm = Machine(log=TARGET / "reboot.log", reboot=True)
+    try:
+        vm.until("ready\n", timeout=30)
+        vm.command("reboot now", "Try reboot, reboot acpi or reboot i8042.")
+        vm.command("edit", "Editor opened")
+        vm.type("keep me")
+        vm.key("ctrl", "s")
+        vm.until("Saved 7 bytes in RAM")
+        vm.key("esc")
+        vm.until("Editor closed")
+        # Esc, a repeated Enter or any other key keeps the session.
+        for answer in ("esc", "ret", "n"):
+            offset = len(vm.log())
+            vm.command("reboot", "Restart RealOS?  1 file in RAM will be lost.\n")
+            if answer == "esc":
+                vm.pixels("reboot-confirm")
+            vm.key(answer)
+            vm.until("Restart canceled.", offset)
+        vm.command("cat notes.txt", "$ cat notes.txt\nkeep me\n")
+        assert vm.guest_events("RESET") == 0, vm.events
+        fresh_start(vm, "reboot", "ACPI reset register 0x0cf9 <- 0x0f")
+        fresh_start(vm, "reboot i8042", "i8042 reset line")
+        fresh_start(vm, "reboot acpi", "ACPI reset register")
+        print("Restart prompt, cancellation and three fresh sessions passed", flush=True)
+    finally:
+        vm.close()
+
+    # QEMU's i440fx machine has a revision 1 FADT without a reset register.
+    # The shell refuses the explicit ACPI method and falls back by default.
+    vm = Machine(log=TARGET / "reboot-pc.log", machine="pc", reboot=True)
+    try:
+        vm.until("ready\n", timeout=30)
+        vm.command("acpi", "Reset        FADT has no reset register\n")
+        vm.command("reboot acpi", "No ACPI reset: FADT has no reset register.")
+        vm.command("echo still here", "$ echo still here\nstill here\n")
+        fresh_start(vm, "reboot", "i8042 reset line")
+        print("Restart without an ACPI reset register passed", flush=True)
+    finally:
+        vm.close()
+
+
+def clock():
+    """Start the RTC just before a leap-day midnight and read it twice."""
+    base = datetime(2024, 2, 29, 23, 59, 57)
+    started = time.monotonic()
+    vm = Machine(log=TARGET / "clock.log", qemu_args=("-rtc", f"base={base:%Y-%m-%dT%H:%M:%S}"))
+    try:
+        vm.until("ready\n", timeout=30)
+        vm.command("acpi", "Clock        CMOS RTC   century at 0x32\n")
+        readings = []
+        for _ in range(2):
+            vm.command("date", "Firmware clock without a time zone.\n")
+            vm.command("uptime", "Uptime:")
+            elapsed = time.monotonic() - started
+            log = vm.log()
+            day, shown = re.findall(r"\n(\w{3}) (\d{4}-\d\d-\d\d  \d\d:\d\d:\d\d)\n", log)[-1]
+            guest = datetime.strptime(shown, "%Y-%m-%d  %H:%M:%S")
+            assert base <= guest <= base + timedelta(seconds=elapsed + 1), (base, guest, elapsed)
+            assert day == ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"][guest.weekday()], (day, guest)
+            h, m, sec = map(int, re.findall(r"Uptime: (\d+)h (\d+)m (\d+)s", log)[-1])
+            readings.append((guest, h * 3600 + m * 60 + sec))
+            time.sleep(2.5)
+        clock_step = (readings[1][0] - readings[0][0]).total_seconds()
+        uptime_step = readings[1][1] - readings[0][1]
+        assert 2 <= clock_step <= 5 and abs(clock_step - uptime_step) <= 1, readings
+        # Freeze updates on this disposable guest's RTC. A plausible,
+        # identical pair of samples is insufficient while SET is high.
+        def monitor(line):
+            return vm.do("human-monitor-command", **{"command-line": line})
+
+        monitor("o/b 0x70 0x0b")
+        status_b = int(monitor("i/b 0x71").split("=")[1], 16)
+        monitor("o/b 0x70 0x0b")
+        monitor(f"o/b 0x71 {status_b | 0x80:#x}")
+        vm.command("date", "Clock unavailable: clock updates disabled.")
+        monitor("o/b 0x70 0x0b")
+        monitor(f"o/b 0x71 {status_b:#x}")
+        vm.command("date", "Firmware clock without a time zone.")
+        print(f"Clock passed: {readings[0][0]} then {readings[1][0]}", flush=True)
+    finally:
+        vm.close()
+
+
+# ACPI_DISABLE values of QEMU's ICH9 (q35) and PIIX4 (i440fx) APM ports.
+ACPI_DISABLE = {"q35": 0x03, "pc": 0xf0}
+
+
+def power_off(machine, legacy):
+    """Cancel twice, then confirm. Only a guest power-off request may end QEMU."""
+    label = f"{machine}{'-legacy' if legacy else ''}"
+    vm = Machine(log=TARGET / f"shutdown-{label}.log", machine=machine)
+    try:
+        vm.until("ready\n", timeout=30)
+        vm.command("acpi", "Power off    PM1a ")
+        control = re.search(r"Power off    PM1a (0x[0-9a-f]+)", vm.log())[1]
+        hmp = lambda line: vm.do("human-monitor-command", **{"command-line": line})
+        if legacy:
+            # Emulate firmware that hands off in legacy mode (SCI_EN clear).
+            hmp(f"o/b 0xb2 {ACPI_DISABLE[machine]:#x}")
+        sci = int(hmp(f"i/h {control}").split("=")[1], 16) & 1
+        assert sci == (not legacy), (machine, legacy, sci)
+        vm.command("shutdown now", "Try shutdown without arguments.")
+        vm.command("edit", "Editor opened")
+        vm.type("keep me")
+        vm.key("ctrl", "s")
+        vm.until("Saved 7 bytes in RAM")
+        vm.key("esc")
+        vm.until("Editor closed")
+        for answer in ("esc", "spc"):
+            offset = len(vm.log())
+            vm.command("shutdown", "Shut down RealOS?  1 file in RAM will be lost.\n")
+            if answer == "esc" and label == "q35":
+                vm.pixels("shutdown-confirm")
+            vm.key(answer)
+            vm.until("Shutdown canceled.", offset)
+        vm.command("cat notes.txt", "$ cat notes.txt\nkeep me\n")
+        offset = len(vm.log())
+        vm.command("shutdown", "Press Y to continue.")
+        vm.key("y")
+        vm.drain()
+        attempt = vm.log()[offset:]
+        assert "Shutting down via ACPI S5, PM1a " in attempt and "failed" not in attempt, attempt
+        assert vm.process.returncode == 0, vm.process.returncode
+        ends = [e["data"] for e in vm.events if e["event"] in ("SHUTDOWN", "RESET")]
+        assert ends == [{"guest": True, "reason": "guest-shutdown"}], vm.events
+        assert ("[power] ACPI mode enabled" in attempt) == legacy, attempt
+        mode = "after leaving legacy mode" if legacy else "from firmware ACPI mode"
+        print(f"Shutdown on {machine} passed {mode}", flush=True)
+    finally:
+        vm.close()
+
+
+BLOCK = 4096
+
+
+def image_hash(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def newest_slot(path):
+    """Byte offset of the snapshot that the newest RealOS header describes."""
+    data = path.read_bytes()
+    headers = []
+    for index in (0, 1):
+        h = data[index * BLOCK:index * BLOCK + 48]
+        if h[:8] == b"RealOSfs":
+            slot, sequence = struct.unpack_from("<IQ", h, 12)
+            slot_blocks = struct.unpack_from("<Q", h, 32)[0]
+            headers.append((sequence, (2 + slot * slot_blocks) * BLOCK))
+    return max(headers)[1]
+
+
+def disk_boot(label, image, *, errors=None):
+    """Boot a new QEMU process with the data disk, optionally through
+    blkdebug, which fails the writes its configuration names."""
+    if errors is None:
+        vm = Machine(log=TARGET / f"disk-{label}.log", REALOS_DISK=str(image))
+    else:
+        config = image.parent / f"disk-{label}.conf"
+        config.write_text("".join(
+            f'[inject-error]\nevent = "pwritev"\nerrno = "5"\n{extra}\n' for extra in errors))
+        drive = f"file=blkdebug:{config}:{image},if=none,id=data,format=raw"
+        vm = Machine(log=TARGET / f"disk-{label}.log",
+                     qemu_args=("-drive", drive, "-device", "nvme,serial=realos-data,drive=data"))
+    vm.until("ready\n", timeout=30)
+    return vm
+
+
+def disk_power_off(vm, warning):
+    offset = len(vm.log())
+    vm.command("shutdown", f"Shut down RealOS?  {warning}\n")
+    vm.key("y")
+    vm.drain()
+    attempt = vm.log()[offset:]
+    assert vm.process.returncode == 0 and "Shutdown failed" not in attempt, attempt
+    assert "[disk] shutdown complete" in attempt, attempt
+
+
+def read_back(vm, path):
+    """A file's exact text as cat prints it."""
+    offset = len(vm.log())
+    vm.command(f"cat {path}")
+    vm.command("echo end", "$ echo end\nend\n")
+    shown = vm.log()[offset:]
+    return shown[shown.index(f"$ cat {path}\n") + len(path) + 7:shown.index("$ echo end\n")]
+
+
+def data_disk():
+    """The cold-boot test. Each step is a new QEMU process sharing one
+    disposable NVMe image. Only that image takes persistent writes."""
+    from data_disk import data_image
+
+    with tempfile.TemporaryDirectory(dir=TARGET) as folder:
+        root = Path(folder)
+        boot = TARGET / "realos.img"
+        alias = root / "alias.img"
+        alias.symlink_to(boot)
+        for bad in (root, alias, root / "bad,name.img"):
+            try:
+                data_image(bad, boot, create=True)
+            except ValueError:
+                continue
+            raise AssertionError(f"unsafe data disk accepted: {bad}")
+        disk = data_image(root / "data.img", boot, create=True)
+        cold_boot(disk)
+        saved = image_hash(disk)
+        data_image(disk, boot, create=True)
+        assert image_hash(disk) == saved, "reopening the image changed it"
+
+
+def cold_boot(disk):
+    entry = "Day 1. Wrote this before the power went off.\nSecond line, Clear sky.\n"
+    more = "Day 2. Still here after a cold boot.\n"
+
+    vm = disk_boot("empty", disk)
+    try:
+        assert "Empty data disk found. Type format to keep files on it.\n" in vm.log()
+        vm.command("disk", "Contents     Empty. Type format to keep files on it.")
+        vm.command("disk", "Data disk    NVMe at ")
+        assert "QEMU NVMe Ctrl" in vm.log() and "Capacity     64 MiB    512-byte sectors" in vm.log()
+        vm.command("ls", "/    in RAM, lost on reboot")
+        vm.command("mkdir early", "Directory created in RAM.")
+        vm.command("format", "Format the empty data disk?  Files in RAM will be saved on it.")
+        vm.key("n")
+        vm.until("Format canceled. Nothing was written.")
+        assert disk.read_bytes() == bytes(64 << 20), "canceled format wrote"
+        vm.command("format", "Press Y to continue.")
+        vm.pixels("disk-format")
+        vm.key("y")
+        vm.until("Disk formatted. Saves now go to the disk.")
+        vm.command("format", "The data disk is already formatted.")
+        vm.command("mkdir notes", "Directory created on the disk.")
+        vm.command("edit notes/journal.txt", "Editor opened")
+        vm.type(entry)
+        offset = len(vm.log())
+        vm.key("ctrl", "s")
+        vm.until(f"Saved {len(entry)} bytes on the disk", offset)
+        vm.pixels("disk-saved")
+        vm.key("esc")
+        vm.until("Editor closed", offset)
+        vm.command("ls notes", "$ ls notes\n/notes    on the disk\njournal.txt ")
+        disk_power_off(vm, "Files are saved on the disk.")
+    finally:
+        vm.close()
+
+    vm = disk_boot("second", disk)
+    try:
+        assert "Data disk ready. 1 file loaded. Saves go to the disk.\n" in vm.log()
+        vm.command("ls", "/    on the disk\nearly/\nnotes/\n")
+        assert read_back(vm, "notes/journal.txt") == entry
+        vm.command("edit notes/journal.txt", "Editor opened")
+        for _ in range(entry.count("\n")):
+            vm.key("down")
+        vm.type(more)
+        offset = len(vm.log())
+        vm.key("ctrl", "s")
+        vm.until(f"Saved {len(entry + more)} bytes on the disk", offset)
+        vm.type("Discard this draft")
+        vm.key("esc")
+        vm.until("Confirm discard", offset)
+        vm.key("esc")
+        vm.until("Editor closed", offset)
+        assert read_back(vm, "notes/journal.txt") == entry + more
+        vm.command("rm early", "Removed from the disk.")
+        disk_power_off(vm, "Files are saved on the disk.")
+    finally:
+        vm.close()
+    saved = image_hash(disk)
+
+    # Every write fails. The editor keeps the change and says so.
+    vm = disk_boot("write-errors", disk, errors=[""])
+    try:
+        assert read_back(vm, "notes/journal.txt") == entry + more
+        vm.command("edit notes/journal.txt", "Editor opened")
+        vm.type("Lost")
+        offset = len(vm.log())
+        vm.key("ctrl", "s")
+        vm.until("[disk] save failed: the disk reported an error", offset)
+        vm.pixels("disk-write-failed")
+        vm.key("esc")
+        vm.until("Confirm discard", offset)
+        vm.key("esc")
+        vm.until("Editor closed", offset)
+        assert read_back(vm, "notes/journal.txt") == entry + more, "discarded draft leaked into RAM"
+        vm.command("ls", "/    on the disk, last write failed\n")
+        vm.command("mkdir later", "Disk write failed: the disk reported an error. The change is in RAM only.\n")
+        vm.command("disk", "Last write failed: the disk reported an error. Disk and RAM may differ.")
+        disk_power_off(vm, "The last disk write failed. Changes may be lost.")
+    finally:
+        vm.close()
+    assert image_hash(disk) == saved, "a failed save changed the disk"
+
+    # Only the header writes fail, after the new snapshot reached the disk.
+    vm = disk_boot("header-errors", disk, errors=['sector = "0"', 'sector = "8"'])
+    try:
+        vm.command("edit notes/journal.txt", "Editor opened")
+        vm.type("Torn")
+        offset = len(vm.log())
+        vm.key("ctrl", "s")
+        vm.until("[disk] save failed", offset)
+        vm.key("esc")
+        vm.key("esc")
+        vm.until("Editor closed", offset)
+        disk_power_off(vm, "The last disk write failed. Changes may be lost.")
+    finally:
+        vm.close()
+    assert image_hash(disk) != saved, "the snapshot write never happened"
+
+    vm = disk_boot("after-errors", disk)
+    try:
+        assert "Data disk ready. 1 file loaded." in vm.log()
+        vm.command("ls", "/    on the disk\nnotes/\n")
+        assert read_back(vm, "notes/journal.txt") == entry + more
+        # The torn save overwrote the older slot. Save again so both slots
+        # hold complete snapshots for the damage test below.
+        vm.command("edit notes/day3.txt", "Editor opened")
+        vm.type("Day 3.")
+        offset = len(vm.log())
+        vm.key("ctrl", "s")
+        vm.until("Saved 6 bytes on the disk", offset)
+        vm.key("esc")
+        vm.until("Editor closed", offset)
+        disk_power_off(vm, "Files are saved on the disk.")
+    finally:
+        vm.close()
+    print("Cold boot passed: formatted, saved, reread exactly in new processes, failed saves kept the last one",
+          flush=True)
+
+    # Damage the newest snapshot. The previous save loads instead.
+    data = bytearray(disk.read_bytes())
+    data[newest_slot(disk) + 6] ^= 1
+    disk.write_bytes(data)
+    vm = disk_boot("damaged-newest", disk)
+    try:
+        assert "Data disk ready. 1 file loaded." in vm.log()
+        vm.command("ls notes", "/notes    on the disk\njournal.txt ")
+        assert read_back(vm, "notes/journal.txt") == entry + more
+        vm.command("cat notes/day3.txt", "No such file or directory.")
+        vm.command("disk", "Contents     RealOS files, save 5,")
+    finally:
+        vm.close()
+    # Damage the other one too. RealOS refuses to write and the files stay in RAM.
+    data = bytearray(disk.read_bytes())
+    for start in (2 * BLOCK, (2 + (len(data) // BLOCK - 2) // 2) * BLOCK):
+        data[start + 9] ^= 1
+    disk.write_bytes(data)
+    refused(disk, "damaged", "The data disk is damaged. RealOS leaves it unchanged. Files stay in RAM.")
+
+    # Data RealOS does not recognize, in the headers or later.
+    foreign = disk.parent / "data-foreign.img"
+    foreign.write_bytes(os.urandom(4 << 20))
+    refused(foreign, "foreign", "The data disk holds other data. RealOS leaves it unchanged. Files stay in RAM.")
+    late = disk.parent / "data-late.img"
+    late.write_bytes(bytes(3 << 20) + b"keep" + bytes((1 << 20) - 4))
+    before = image_hash(late)
+    vm = disk_boot("late-data", late)
+    try:
+        assert "Empty data disk found." in vm.log()
+        vm.command("format", "Press Y to continue.")
+        vm.key("y")
+        vm.until("Format failed: the disk holds other data.")
+        vm.command("disk", "Contents     Empty. Type format to keep files on it.")
+    finally:
+        vm.close()
+    assert image_hash(late) == before, "format changed a disk with data"
+    small = disk.parent / "data-small.img"
+    small.write_bytes(bytes(512 << 10))
+    refused(small, "small", "The data disk is smaller than 1 MiB. RealOS leaves it unchanged. Files stay in RAM.")
+    # Even an otherwise suitable QEMU device must opt in to data writes.
+    drive = f"file={foreign},if=none,id=other,format=raw"
+    before = image_hash(foreign)
+    vm = Machine(log=TARGET / "disk-other.log", qemu_args=(
+        "-drive", drive, "-device", "nvme,serial=other,drive=other"))
+    try:
+        vm.until("ready\n", timeout=30)
+        vm.command("disk", "Data disk unavailable: not the RealOS data disk.")
+        vm.command("format", "RealOS formats only an empty data disk.")
+    finally:
+        vm.close()
+    assert image_hash(foreign) == before
+    print("Damaged snapshots fall back, and damaged, foreign, partly used and small disks stay unchanged",
+          flush=True)
+
+
+def refused(image, label, banner):
+    before = image_hash(image)
+    vm = disk_boot(label, image)
+    try:
+        assert banner + "\n" in vm.log(), vm.log()
+        vm.command("format", "RealOS formats only an empty data disk.")
+        vm.command("mkdir notes", "Directory created in RAM.")
+        vm.command("ls", "/    in RAM, lost on reboot")
+        disk_power_off(vm, "No files in RAM.")
+    finally:
+        vm.close()
+    assert image_hash(image) == before, f"{label} disk changed"
+
+
+if __name__ == "__main__":
+    machine = Machine()
+    try:
+        test(machine)
+    finally:
+        machine.close()
+    clock()
+    restart()
+    for model in ("q35", "pc"):
+        for legacy in (False, True):
+            power_off(model, legacy)
+    data_disk()

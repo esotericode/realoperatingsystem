@@ -1,1 +1,290 @@
-# realoperatingsystem
+# RealOS
+
+RealOS is a hobby OS written in Rust for x86-64 UEFI computers.
+The shell opens in a clean text console.
+Type `sky` to see the mountain observatory or `flight` to fly through the stars.
+
+**Working Dell build — `v0.1.1-b0003`.** The owner booted RealOS from USB
+on a Latitude 5520 and reported that everything they tried worked. The
+[hardware record](docs/DESIGN.md#hardware-record) separates that report
+from the automated QEMU tests.
+
+**Next Dell test — `v0.1.5-b0022`.** This build includes `reboot`, `shutdown`,
+`date`, larger notes and directories, with fixes for long commands and
+firmware handling. Its QEMU data disk leaves the Dell's SSD alone. These
+changes have only been tested in QEMU and on the development host. See the
+[hardware session](docs/ROADMAP.md#pending-hardware-session) checklist.
+
+On the Dell, the shell, editor and files run entirely in RAM. **Files last
+for one boot.** In QEMU, `make disk-run` adds a virtual NVMe data disk, and
+saved notes survive a power-off. `reboot` and `shutdown` end the session
+after asking, and `date` reads the firmware clock. Notes can grow to 1 MiB
+on the kernel heap and live in directories. The [v0.2.0 plan](docs/ROADMAP.md)
+continues with editor polish.
+
+**Continuing development?** Start with [AGENTS.md](AGENTS.md) for project
+goals, engineering decisions, verification and build numbering. All
+development happens on the `main` branch. The [original Dell build](docs/REFERENCES.md#identify-a-build)
+predates the public Git history.
+In `target/`, `realos.img` and `realos-usb.img` point to the latest build
+of each image type. Check the numbers before pairing files.
+
+## Take it for a spin
+
+With the [build tools](#build-and-verify) installed, run this from the repository root.
+
+```sh
+make run
+```
+
+Click inside the QEMU window, type `sky night` and press Enter. Use
+`sky off` to get the full console back. Now try `flight`. Steer with the arrow
+keys, tap Space to toggle boost and press Esc to land.
+Type `reboot` and press Y to start a fresh session in the same window.
+Type `shutdown` and press Y to power off the guest and close QEMU.
+
+To keep notes between runs, use `make disk-run` instead. The first time,
+type `format` and press Y to prepare the empty disk. See
+[Keep notes on a virtual disk](#keep-notes-on-a-virtual-disk).
+
+| Command | What happens |
+| --- | --- |
+| `help` | List the built-in commands. |
+| `edit` | Open `notes.txt` in the current directory. Use `edit hello.txt` or `edit /notes/day1.txt` to name a different file. |
+| `ls` | List the current directory: directories first, then files and their sizes. `ls notes` lists another. |
+| `cat hello.txt` | Print the contents of a saved file. |
+| `rm hello.txt` | Immediately remove the named file or empty directory. |
+| `mkdir notes` | Make a directory. Its parent must already exist. |
+| `cd notes` | Move into a directory. `cd ..` goes up and `cd` alone returns to `/`. The prompt shows where you are. |
+| `pwd` | Print the full path of the current directory. |
+| `disk` | Show the data disk, its size and what it holds. |
+| `format` | Prepare an empty data disk after you press Y, and save the files in RAM on it. |
+| `sky` | Show the landscape at dusk, then cycle through night, dawn and dusk. |
+| `sky night` | Choose a scene directly with `sky dusk`, `sky night` or `sky dawn`. |
+| `sky off` | Hide the landscape and restore the extra text rows. |
+| `flight` | Fly through a star field and return to the same console. |
+| `about` | Inspect the display mode, usable memory at handoff and keyboard queue overflow count. |
+| `cpu` | Identify the processor and selected features reported by CPUID. |
+| `acpi` | See the CPU count, interrupt controllers, firmware routes and active controller. |
+| `protect` | Check active kernel page permissions and the guards around all six stacks and the heap. |
+| `memory` | Compare boot-time ranges, free 4 KiB frames, allocator overhead and kernel heap use. |
+| `stress 256` | Write and check two patterns across 1 MiB of scratch RAM, then release it. Use 1–256 pages or omit the count for 64. |
+| `memmap 2` | Inspect the second page of physical address ranges. Start with `memmap`. |
+| `display` | Inspect the framebuffer, color shifts and text cell size. |
+| `dmesg` | Read the boot checkpoints, firmware mode and kernel build ID. |
+| `keytest` | Watch scan codes and decoded key events until Esc. |
+| `date` | Read the date and time from the PC's battery-backed clock. It has no time zone. |
+| `uptime` | Read elapsed time from the kernel's periodic timer. |
+| `reboot` | Restart after you press Y. Any other key cancels. Files in RAM are lost. `reboot acpi` and `reboot i8042` try one method. |
+| `shutdown` | Power off through ACPI after you press Y. Any other key cancels. Files in RAM are lost. |
+| `echo hello` | Print a message. |
+| `clear` | Clear the text while keeping the view. |
+
+Up and Down recall the last eight commands. Left, Right, Home, End, Backspace
+and Delete edit a line. Esc or Ctrl+C cancels it. Ctrl+L clears the console
+and keeps your draft. Input is US ASCII. The shell accepts 431 characters,
+enough for `mkdir ` and a full 425-character path. If you type past the
+limit, Enter cancels the command. Press Esc to start over.
+
+## Write a note
+
+1. Type `edit` and press Enter. Type a few lines. Use the arrows, Home, End,
+   Delete and Backspace to edit. Long lines scroll horizontally. The title
+   shortens long paths from the left to keep the filename and save state visible.
+2. Press Ctrl+S to save, then Esc to return to the shell. If you
+   have unsaved changes, Esc asks for a second press to discard them.
+3. Run `ls`, then `cat notes.txt`. Run `edit` again to continue.
+
+**Without a data disk, saved files vanish when the VM exits, crashes or
+reboots.** The editor title and `ls` say where files are kept. The file
+store keeps up to 1,024 files and directories on the kernel heap, nested
+up to 16 levels below `/`. Each file holds up to 1 MiB. If memory runs out,
+the editor refuses the key or the save and keeps your text and the last
+save. `memory` shows how much of the heap is in use.
+
+Paths work as on other systems. `/notes/day1.txt` starts at the root and
+`day1.txt` starts in the current directory. `.` is the current directory
+and `..` its parent. Names are case-sensitive and can use 1–24 ASCII letters,
+digits, dots, underscores and hyphens. `rm` refuses a directory that still
+holds something or that you are in. The editor accepts printable US ASCII
+and newlines. Shell output, including `cat` and `keytest` events, is mirrored
+to the serial terminal.
+
+## Keep notes on a virtual disk
+
+`make disk-run` boots QEMU with `target/data.img`, a 64 MiB virtual NVMe
+disk that it creates once and keeps. The boot image stays in snapshot
+mode. Only the data disk keeps writes. To use a different disposable
+image, run `make disk-run DATA_DISK=path/to/disk.img`. The launcher creates
+a missing file and preserves an existing one. Use a regular file separate
+from the boot image, sized in whole 4 KiB blocks.
+
+1. On an empty disk, RealOS says `Empty data disk found`. Type `format` and
+   press Y. Files already in RAM move to the disk.
+2. Write and save a note. The editor shows `Saved on the disk`, and `ls`
+   shows `on the disk`. Each save, `mkdir` and `rm` is written and flushed
+   before the shell reports it.
+3. Type `shutdown`, press Y, then run `make disk-run` again. RealOS loads
+   the files and `cat` shows the same text.
+
+A save never overwrites the previous one. After a power cut, RealOS loads
+the newest complete save. A failed save leaves an `Unsaved` draft open.
+Retry with Ctrl+S or press Esc twice to discard the draft and return to
+the previous copy in RAM. If the final flush fails, check the disk after
+reboot. A failed write after `mkdir` or `rm` leaves that change in RAM
+until a later successful save.
+
+RealOS formats only a disk that reads as all zeros, from 1 MiB to
+256 MiB plus 8 KiB. It refuses conflicting or foreign headers. Delete
+`target/data.img` to start over. `cargo clean` deletes it too, along with
+the rest of `target/`.
+
+This build accepts only QEMU's NVMe controller with the launcher's
+`realos-data` serial. The Dell's internal SSD is listed by `disk` and left alone.
+
+## If the kernel stops
+
+Photograph the entire report before restarting. Keep the matching kernel
+ELF. A CPU exception includes the vector, instruction address and register
+state. A page fault also shows the attempted access and virtual address.
+A Rust panic includes a message and source location when available.
+[Fault diagnosis](docs/REFERENCES.md#capturing-a-fault) explains how to
+match a photo to an ELF and look up an address. Before video is usable
+only serial diagnostics are available. A hang or abrupt reset can leave
+no report.
+
+## Boot from USB
+
+Use `make usb-run` to try the USB menu in QEMU. On the Dell, use F12 to
+select a prepared disposable USB drive from the one-time UEFI boot menu.
+At the RealOS menu, **press Down once and Enter within five seconds for
+the shell**. The USB image requests 1920×1080.
+
+| Menu entry | What to expect |
+| --- | --- |
+| **RealOS hardware check** | Default after five seconds. Shows the build ID, display, memory and firmware routes, then **stops by design** before keyboard or timer setup. Restart to choose another entry. |
+| **RealOS shell** | Interactive console with automatic interrupt routing. Try `acpi`, `uptime`, `stress 256` and `keytest`. |
+| **RealOS shell (legacy PIC)** | Forces `irq=pic` for comparison if the normal shell has trouble on a compatible PC. |
+| **RealOS keyboard check** | Polls the keyboard with interrupts disabled and no timer. Tap A and Left to see key events. Esc ends the test and leaves the result visible. |
+
+The firmware can leave the keyboard flag clear even when the built-in
+keyboard works. The hardware check only reports the flag. The shell and
+keyboard check try the controller on supported machines.
+
+The hardware check also shows the firmware's reset register, the
+power-off registers and sleep type RealOS would use, and the clock's
+century register. `reboot` in the shell
+restarts through the firmware, which then follows its own boot order.
+The one-time F12 choice may not survive a restart, so be ready to select
+the USB drive again. From the RealOS menu, the hardware check starts again
+after five seconds. On unfamiliar firmware, `shutdown` may be unavailable.
+The hardware report and `acpi` show the reason on the `Power off` line.
+
+The build creates an unsigned image file and never flashes a drive.
+UEFI and Limine load RealOS. The kernel requires an i8042-compatible
+keyboard for input and has no native USB stack, physical disk support or installer.
+Keep the internal SSD untouched. Photograph any failure and record the
+menu choice and numbered image.
+
+## Build and verify
+
+On Linux, install rustup, a host C linker, GNU Make, Python 3.11 or newer,
+curl, sha256sum, tar, xz and mtools. Use QEMU system x86-64 with OVMF
+firmware and a graphical backend for interactive runs. USB packaging uses
+util-linux `sfdisk`. Install GNU binutils for `readelf`, `nm` and `addr2line`
+in the USB and crash tests.
+
+The first build fetches the [pinned toolchain](rust-toolchain.toml) via
+rustup, the [locked dependencies](Cargo.lock) and a checksum-verified
+Limine release. The [Makefile](Makefile) also supports local tools in
+`.tools/bin/`. If firmware discovery fails, set `OVMF` to the absolute
+path of an x86-64 OVMF firmware file. QEMU uses a virtual disk in snapshot
+mode and no network adapter. Interactive runs restart when the guest resets.
+The tests add `-no-reboot` so an unexpected reset ends QEMU, except where a
+test expects one. The build needs no root access or mounts.
+
+### Verification
+
+Run `make check` to test the Rust code without creating an image. Before a
+hardware test, run the whole suite sequentially from the repository root.
+One Make invocation shares a single build number across the suites.
+
+```sh
+make -j1 check smoke crash-test usb-test
+```
+
+| Command | Result |
+| --- | --- |
+| `make image` | Build a 32 MiB FAT image in `target/RealOS-v*.img` with Limine and the release kernel. |
+| `make run` | Launch it with QEMU software emulation, 256 MiB RAM, one CPU and serial logs in the terminal. |
+| `make disk-run` | Launch it with a persistent 64 MiB NVMe data disk at `target/data.img`, created if missing. |
+| `make run ACCEL=kvm RESOLUTION=1920x1080` | Try hardware virtualization and a larger display on a KVM host. |
+| `make usb-image` | Build and check a 128 MiB GPT image with a FAT32 EFI system partition at `target/RealOS-v*.raw`. |
+| `make usb-run` | Boot this image through an emulated xHCI controller in QEMU. |
+| `make usb-test` | Test the report and normal shell with eight virtual CPUs, the PIC shell with one, polling without a timer and the report without either device. |
+| `make test` | Run ACPI, frame allocator, heap, paging, keyboard, path, file, editor, PCI, NVMe and disk format tests on the host. |
+| `make check` | Run those tests, Rust formatting checks and Clippy on host and kernel code. |
+| `make smoke` | Exercise the shell, hardware probes, files and directories, including a note larger than 4 KiB, through QEMU keyboard events, screen captures and the serial log. Then read a guest clock that starts just before a leap-day midnight, restart the guest four times in two machines and check each fresh session. Power off q35 and i440fx guests from firmware ACPI mode and from legacy mode. Finally, run the cold-boot test on a disposable NVMe disk in separate QEMU processes. It covers failed writes, damaged saves and disks RealOS must leave alone. |
+| `make crash-test` | Check 15 failure cases in disposable VMs, including stack overflow, double fault, a heap overrun and a failed allocation. Requires GNU addr2line, nm and readelf. |
+
+The ordinary image requests 1280×720. `RESOLUTION` changes this request
+only for the ordinary image. [scripts/qemu](scripts/qemu) accepts `ACCEL`,
+`REALOS_MACHINE`, `REALOS_RAM`, `REALOS_CPUS` and `REALOS_DISK`. The smoke test saves
+screenshots and `serial.log` under `target/`. Check the display line for
+the actual mode. Close the guest before rebuilding its image.
+
+### Numbered builds
+
+Every Make invocation that builds the kernel reserves a fresh number.
+Fresh clones start above the last shared build. Later numbers are local
+to each checkout, so coordinate releases between machines.
+Keep the numbered USB `.raw` and matching `.elf` together. The smaller
+`.img` is for direct QEMU boots. Copy deliveries out of `target/` before
+`cargo clean`. Only the local counter survives cleaning.
+
+To replay an existing USB image without rebuilding, substitute its path
+in this example. [Build identification](docs/REFERENCES.md#identify-a-build)
+explains how to check the exact kernel and match a fault report.
+
+```sh
+REALOS_USB=1 REALOS_IMAGE=target/RealOS-v0.1.1-b0003.raw scripts/qemu -serial stdio
+```
+
+## How it works
+
+- `kernel/boot.rs` and `kernel/link.ld` handle the Limine handoff.
+  `kernel/descriptors.rs` installs the GDT, TSS, IDT and exception stacks.
+  `kernel/irq.S` provides interrupt and exception entry points.
+- `src/frames.rs` and `kernel/memory.rs` manage physical frames.
+  `src/heap.rs` and `kernel/heap.rs` run the kernel heap in a fixed window
+  of up to 64 MiB. `src/paging.rs` and `kernel/memory/paging.rs` build a fresh
+  address space and verify permissions before switching to it. Both boot
+  modes require four-level paging, write protection (WP) and execute
+  disable (NX). The USB report shows WP + NX after the switch.
+- `src/acpi.rs` and `kernel/platform.rs` validate and decode the firmware
+  tables. `kernel/apic.rs` routes the timer and keyboard to the boot CPU.
+- `kernel/hardware.rs` handles serial output, the fallback PIC, the PIT,
+  the CMOS clock and the keyboard interrupt queue. `src/rtc.rs` validates
+  and decodes clock readings. The CPU sleeps between events. The timer
+  counts delivered ticks and can drift under load.
+- `src/i8042.rs` handles the keyboard controller handshake.
+  `src/keyboard.rs` decodes scan codes in the foreground.
+- `src/power.rs` chooses a restart method. `src/aml.rs` reads the `\_S5`
+  sleep type from the DSDT without an AML interpreter. `kernel/power.rs`
+  performs the restart or ACPI soft-off and waits a bounded time, so a
+  failed request returns to the shell.
+- `kernel/crash.rs` reports fatal failures separately from the shell.
+  `kernel/diagnostics.rs` handles hardware queries and keyboard tests.
+- `src/editor.rs` implements shell line editing. `src/path.rs` parses
+  paths. `src/files.rs` holds the directory tree and editable documents
+  on the heap. `kernel/notepad.rs` handles the editor UI and listings.
+- `src/store.rs` defines the disk format. `src/pci.rs` and `src/nvme.rs`
+  decode PCI and NVMe structures. `kernel/disk.rs` drives the NVMe
+  controller and `kernel/storage.rs` decides where each change is kept.
+- `kernel/main.rs` dispatches trusted built-ins. There are no user processes.
+- `kernel/video.rs` and `kernel/console.rs` draw changed text cells into a
+  32-bit RGB framebuffer. The landscape, wordmark and moving stars are drawn
+  in Rust in `kernel/scene.rs` and `kernel/flight.rs`.
+
+See the [design decisions](docs/DESIGN.md), [technical references](docs/REFERENCES.md)
+and [next task](docs/ROADMAP.md#next-task) before extending the kernel.

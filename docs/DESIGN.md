@@ -1,0 +1,534 @@
+# RealOS design decisions
+
+RealOS is a hobby operating system for people who enjoy discovering how a
+computer works. The point of each milestone is something a person can do on
+the machine. Keep the experiments small enough to understand and easy to undo.
+
+## Interaction goals
+
+Keep the console readable and full height with a dark background, warm
+highlights and a bright block cursor. The standard QEMU image goes straight
+to the shell. The USB image defaults to a hardware report so the owner can
+photograph it even if input fails. See the [USB menu](../README.md#boot-from-usb).
+
+The shell is a built-in kernel monitor with line editing, history and
+commands that inspect live state. `sky` reveals the landscape and `sky off`
+restores the space to the console. Preserve that choice across clears and
+flights. Aim for immediate keystroke feedback even while a scene is
+changing. Avoid staged boot messages and artificial delays.
+
+The [roadmap](ROADMAP.md) gives the next interactive milestone and its
+acceptance tests. A graphical desktop is a longer-term goal. Keep a text
+console available even if the compositor fails.
+
+## Kernel boundaries
+
+RealOS runs a modular monolithic Rust kernel on one boot CPU. Keep privileged
+operations in the platform layer and prefer ordinary, testable Rust elsewhere.
+Avoid a general driver framework until we have a second use for it.
+
+- **Boot.** Use Limine to load a freestanding x86-64 ELF through UEFI. Validate
+  the boot protocol and framebuffer layout before drawing. Treat the memory
+  map as input, never as permission to overwrite arbitrary physical memory.
+- **Memory.** Allocate complete 4 KiB pages from usable RAM above 1 MiB.
+  Reject malformed ranges and overlap with usable RAM before writing any
+  metadata. Keep the kernel, active tables, display, firmware and loader
+  responses reserved. Keep bootloader memory reserved while any responses are
+  still in use. The [kernel heap](#kernel-heap) takes a fixed share at boot.
+- **Interrupts.** Discover controllers and interrupt overrides from ACPI.
+  Route the PIT and keyboard through the I/O APIC to the boot CPU. Keep the
+  legacy PIC option for diagnosis on compatible hardware. Queue input, then
+  decode it, run commands and draw in the foreground. Sleep between events.
+- **Storage.** Keep files in RAM unless a [data disk](#data-disk) holds a
+  RealOS volume. Write each change through to the disk before reporting it.
+  Never write to a disk RealOS does not recognize.
+- **Display.** One writer owns the framebuffer. Respect stride and color
+  masks. Paint only changed areas on ordinary keypresses. Keep the line
+  editor independent of pixel geometry and device registers.
+- **Reliability.** Give early failures a serial diagnostic and a safe halt.
+  After validating the framebuffer, report fatal errors there even if the
+  console has yet to start. Keep the exact ELF with each hardware test image.
+  Test logic on the host and boot the real kernel under QEMU. Exercise the
+  emulated keyboard and examine pixels, including error paths and scrolling.
+  Keep hardware checks separate from emulator results.
+- **Responsiveness.** Prioritize input ahead of optional animation work.
+  A future latency benchmark should measure the time from input arrival to
+  the last framebuffer write under idle and busy workloads, including slow
+  outliers. That interval excludes keyboard scanning and panel refresh.
+  A camera can measure actual key-to-light latency. There is no measured
+  latency target yet.
+
+## Hardware record
+
+The physical target is a **Dell Latitude 5520** booted from removable USB
+media through 64-bit UEFI. The [build identification guide](REFERENCES.md#identify-a-build)
+explains how to match a report, source commit, image and kernel ELF.
+
+| Build and displayed kernel ID | Evidence from the Dell |
+| --- | --- |
+| v0.1.0 · `480bae3ccfe26524` | The hardware report worked. The shell panicked on the clear FADT keyboard flag before sending any keyboard commands. Timer setup comes later, so zero ticks was expected. |
+| **v0.1.1-b0003** · `60a64608ca81b4e5` | The owner reported a successful USB boot and success with everything they tried. This is the working baseline, tagged at `1bc8cdf` in the original local history. The owner did not itemize the commands or interrupt mode tested. |
+
+The first report showed 1920×1080 video at 7680 bytes per row, 15,987 MiB
+usable RAM at handoff, eight enabled logical processors and one running.
+Firmware advertised legacy PIC support, I/O APIC 2 with GSI base 0, timer
+GSI 2 and keyboard GSI 1. Both routes were edge-triggered, active high.
+Discover these values at boot. A firmware route alone cannot demonstrate
+interrupt delivery.
+
+Separately, the baseline passed 26 host tests. QEMU covered the interactive
+shell, editor, memory checks, 13 crash cases and all four USB entries,
+including xAPIC and legacy PIC routing, keyboard polling without a PIT and
+the hardware report without a keyboard controller or PIT. See
+[verification](../README.md#verification) to repeat these checks on a new build.
+
+For future physical tests record the image number, kernel ID, selected menu
+entry and what actually ran. If the shell responds, `dmesg`, `acpi` and
+`uptime` help distinguish kernel identity, active routing and timer progress.
+Capture a failure before restarting. Keep raw device reports local.
+
+## Boot and memory discovery
+
+In one Make invocation the ordinary and USB images share a kernel ELF.
+The USB hardware check performs discovery and page-table setup, draws a
+static report and halts before interrupt routing, keyboard or timer setup.
+The other entries can activate drivers.
+
+Limine base revision 4 maps the ACPI tables. Check the entire span against
+the memory map before reading even a header. Bound lengths, verify checksums
+and walk the XSDT or RSDT. The MADT supplies processor counts, controller
+addresses and ISA overrides. The FADT can advertise an i8042. We
+support up to eight I/O APICs and require the timer and keyboard to share
+one for APIC routing.
+
+The allocator uses a bitmap over up to 512 usable runs, skipping holes.
+Reserve the bitmap at the start of the largest run before issuing any
+ownership tokens. The `protect` command checks the live root. `make smoke`
+and `make usb-test` verify that the frames retained after the scratch test
+account for exactly the page tables and heap. Host tests cover exhaustion,
+permission bits, large-page boundaries, invalid ranges and reuse.
+
+## Address space and stack protection
+
+RealOS starts on a linked 512 KiB stack, loads its own GDT, TSS and IDT,
+then reads firmware tables while Limine still maps them. Only the decoded
+platform data is used after switching roots. Build a fresh four-level
+tree with supervisor pages. Code is read/execute, writable memory is
+non-executable, and constants, boot requests, CPU descriptors and loader
+memory become read-only. Leave the low half empty. Omit the entire kernel
+image from the physical direct map to avoid aliasing code and stack guards.
+Use 2 MiB leaves for aligned RAM runs and 4 KiB pages for edges and devices.
+Keep framebuffer caching consistent with the handoff. Map the controller
+window uncached only for APIC setup.
+
+Check all kernel pages, the active framebuffer base and the guard gaps
+before loading CR3. Flush global translations when switching. The page
+table frames themselves remain writable to the kernel for later mappings.
+Loader memory remains reserved. No heap, secondary CPUs or user address
+spaces participate in this transition. The heap is mapped afterwards.
+
+Seven unmapped pages border six stacks, with neighbors sharing one guard.
+Separate 32 KiB stacks receive double faults, page faults, NMIs and machine
+checks via the CPU interrupt stack table. A sixth stack runs the final
+reporter. Guards become active at the root switch and catch accesses to the
+guard pages. A jump over an entire guard can still corrupt adjacent memory.
+
+## Interrupt delivery
+
+The shell respects the existing local APIC mode. Use the x2APIC path
+only if the firmware already enabled it. Route only the timer
+and keyboard, with physical destination IDs below 255. Keep the PIC masked
+during APIC use. Before committing either route, an unsupported configuration
+can select the PIC if ACPI advertises it or platform discovery failed on
+this PC target. `irq=pic` explicitly selects the fallback. `irq=apic`
+turns failure to prepare APIC routing into a diagnostic. Once committed,
+require two timer ticks within a bounded cycle budget. A timeout halts with
+a report identifying the controller. Avoid live rerouting after a failure.
+
+The PIT requests 100 Hz. Uptime counts delivered ticks. IRQ1 is the only
+producer of scan codes in the shell queue. The foreground is the only
+consumer. The empty check runs with interrupts disabled, followed by
+`sti` and `hlt` together when idle to avoid missing a wakeup. Preserve
+that ordering or revisit the design when adding more CPUs or tasks.
+
+## Latitude 5520 keyboard handoff
+
+On this Dell, Linux identifies a translated PS/2 keyboard on IRQ1 with
+the standard ports even though the FADT 8042 bit is clear. Keep the
+automatic report passive. In the shell or explicit keyboard check, a clear
+flag permits a bounded handshake on PC-compatible machines only. Reject
+floating, inactive or stuck status ports and require repeatable controller
+configuration reads before changing the ports. Require a scanning ACK,
+allow a stale menu key release, and bound resends. The PC flag is a
+heuristic. We do not yet enumerate ACPI namespace devices.
+
+The fourth USB entry tests keyboard input by polling, without enabling
+interrupts or starting the timer. Reported scan codes isolate a working
+keyboard from later timer and IRQ failures. Esc stops this test.
+
+The shell still depends on the legacy interval timer, translated
+PS/2 keyboard input and working interrupt delivery. No secondary CPU starts.
+QEMU has exercised xAPIC and the PIC. The path for firmware that left
+x2APIC enabled still needs a test.
+
+## Restart
+
+`reboot` asks before ending the session because RAM files never survive
+it. Only Y continues. Esc, Enter or any other key cancels, so a held Enter
+from the command line cannot confirm. The shell owns the prompt, method
+names and messages. `kernel/power.rs` performs the platform write.
+
+Discovery copies the FADT reset register while the firmware tables are
+still mapped. It requires FADT revision 2 or later, at least 129 bytes,
+the `RESET_REG_SUP` flag and a nonzero 16-bit port in system I/O space.
+Like ACPICA, RealOS writes 8 bits and ignores the bit width and offset
+fields, which some firmware fills incorrectly. Registers in memory or PCI
+configuration space are reported as unsupported. A missing or unusable
+register only changes the `Reset` line in `acpi` and the hardware check.
+It never fails discovery or changes interrupt routing.
+
+The default order follows Linux: the ACPI register first, then the i8042
+reset pulse (controller command 0xFE). The shell only starts after the
+i8042 handshake, so the fallback is always available there. The ACPI write
+waits up to half a second. The i8042 path pulses up to five times, waiting
+a tenth of a second after each. Waits count timer ticks with a cycle bound
+in case the timer has stopped. If the machine is still running, the shell
+says so and the RAM files remain. `reboot acpi` and `reboot i8042` select
+a single method so a hardware test can tell which one works.
+
+RealOS does not fall back to a triple fault, EFI runtime services or an
+unadvertised write to port 0xCF9. A triple fault would hide which method
+failed. EFI runtime calls need mappings the kernel does not create. Port
+0xCF9 is chipset-specific unless the FADT names it. Panics, exception
+reports and both USB diagnostics still halt with the screen visible.
+
+QEMU covers the ACPI register on q35 (I/O 0xCF9) and the i8042 pulse on
+q35 and i440fx. QEMU's i440fx FADT has no reset register, which exercises
+the unsupported case. OVMF does not boot with `acpi=off` on either machine,
+so platforms without ACPI tables are covered only by host tests. The Dell has not run this code. On hardware, the
+firmware chooses the next boot device. A one-time boot selection may not
+persist after the restart.
+
+## Power off
+
+`shutdown` uses the same confirmation as `reboot`, then requests ACPI soft
+off (S5). Discovery copies everything it needs before the page-table switch:
+the PM1a and optional PM1b control and status registers, `SMI_CMD` with
+`ACPI_ENABLE` and `ACPI_DISABLE`, and the S5 sleep types. A nonzero 64-bit
+register block from FADT revision 3 or later wins over the 32-bit one, as
+in ACPICA. The PM1 blocks must fit in system I/O space, support word
+access at the base and have disjoint ranges. Validate the complete
+event blocks including their enable halves before clearing any status.
+Hardware-reduced ACPI, which uses the sleep control register instead,
+is unsupported. As with the reset register, unsupported data never fails
+discovery. The shell names the reason and stays usable.
+
+The sleep types come from the `\_S5` package in the DSDT. The DSDT must
+pass its signature, length and checksum checks. RealOS has no AML
+interpreter. [The reader](../src/aml.rs) walks a subset of root declarations
+and up to eight nested root scopes. It skips the bodies of methods,
+conditions, devices, named data buffers and non-root scopes by length.
+It also steps over `External` and `Alias` declarations, which compilers
+commonly emit at the root.
+An earlier byte search could mistake embedded data for a declaration.
+The reader now accepts a literal `Name (_S5, Package)` only at a declaration
+boundary. The element count must match, every element must be an integer
+constant and the first two must fit in three bits. Conflicting declarations,
+unknown root terms and malformed lengths disable shutdown. This can
+exclude otherwise valid firmware. It leaves shell and reboot available.
+
+The sequence follows ACPI 6.6 sections 16.3.1 and 16.1.7 and the register
+writes of ACPICA's legacy sleep. If `SCI_EN` is clear, require a reversible
+mode switch, write `ACPI_ENABLE` and poll `SCI_EN` for up to three seconds.
+An unresponsive control port or lack of ownership prevents the sleep
+writes. Read split PM1a and PM1b control blocks as one value, their OR,
+including during mode detection, polling and restoration. See the
+[ACPI hardware specification](https://uefi.org/specs/ACPI/6.6/04_ACPI_Hardware_Specification.html)
+section 4.8.1 and [ACPICA's register access](https://github.com/torvalds/linux/blob/v6.18/drivers/acpi/acpica/hwregs.c).
+Preserve unrelated bits in both writes and clear the write-only
+`GBL_RLS` and `SLP_EN` bits. Clear the fixed PM1 status bits, write
+`SLP_TYP` and then `SLP_TYP` with `SLP_EN`. If the machine is still
+running a second later, restore legacy mode when RealOS changed it and
+report the failure with the RAM files intact.
+
+RealOS cannot run `_PTS` or other AML, and it leaves general-purpose
+events alone. The SCI is never routed. A stray interrupt on an unmasked
+vector is still a fatal report. QEMU ignores these differences. Physical
+firmware may not, so treat the Dell as untested until a hardware session.
+Its hardware check shows the PM1a port and sleep type for a photo first.
+
+QEMU covers q35 (ICH9, 64-bit register blocks) and i440fx (PIIX4, a
+revision 1 FADT with 32-bit blocks). OVMF hands off in ACPI mode. The
+smoke test also writes `ACPI_DISABLE` through the QEMU monitor first,
+which exercises the switch back to ACPI mode. Each power-off must end
+QEMU with exactly one `SHUTDOWN` event that the guest requested.
+
+## Date and time
+
+`date` reads the PC's battery-backed CMOS clock (MC146818-compatible) on
+demand. It is independent of `uptime`, which counts timer ticks since the
+shell started. There is no time zone and no clock setting. Other systems on
+the same PC may keep the clock in local time (Windows) or UTC (Linux).
+RealOS prints what the clock holds and says so.
+
+The kernel reads the time and date fields, status registers B and D and
+an optional century register. It waits while status register A reports
+an update in progress, then requires two complete reads to agree. Reject
+a clock with updates disabled even if the readings agree. Remember a
+cleared validity bit for the rest of the boot because reading register D
+can itself set the bit. An absent chip reads 0xFF, never finishes an
+update and reports that the clock is not responding.
+Index writes keep bit 7 clear, which leaves NMIs enabled as Linux does.
+The index port is often write-only, so its old value cannot be restored.
+Only the foreground reads the clock.
+
+The FADT supplies the century register index, which must lie outside the
+clock registers in bank 0. The IA-PC flag for an absent CMOS clock disables
+`date`. `src/rtc.rs` handles BCD and binary, 12- and 24-hour modes and month
+lengths, including leap years. Every field is range-checked, so invalid data
+fails with a message instead of printing an impossible date. Without a
+century register, years 70–99 mean 1970–1999 and 00–69 mean 2000–2069.
+The weekday is computed from the date because register 6 is unreliable.
+
+QEMU starts the clock at a fixed instant before a leap-day midnight. The
+smoke test bounds each reading by the host's elapsed time and compares the
+clock's progress with `uptime`. It then freezes and resumes the guest
+clock to test error handling. OVMF resets out-of-range years at boot, so
+century rollover and unusual encodings are host tests only.
+
+## Kernel heap
+
+Rust's global allocator runs over one fixed window of virtual memory at
+`0xffff_ffff_0000_0000`, 2 GiB below the kernel image. After the switch to
+RealOS's page tables, the kernel backs the window with a quarter of the free
+frames, rounded down to whole MiB and capped at 64 MiB. Unmapped pages on
+both sides turn an overrun into a page fault. The window never grows or
+shrinks, so allocation never edits page tables or takes frames from the
+pool. The cost is RAM reserved whether or not it is used: 48 MiB of the
+smoke test's 256 MiB guest, and 64 MiB on larger machines. Growing on
+demand would require the allocator to share the frame pool and page tables
+with `Memory` from inside any allocation. Revisit that when a subsystem
+needs more than the cap.
+
+[src/heap.rs](../src/heap.rs) keeps one bit per 16-byte granule, set while
+allocated, in the first pages of the window. It is the frame allocator's
+design at a finer grain. Allocation is first fit from the lowest word with
+a free bit, skipping whole allocated runs, and honors alignments up to
+4 KiB. Rust passes each block's size back on release, so blocks carry no
+headers and adjacent free blocks merge without extra work. `realloc` grows
+or shrinks in place when the neighboring granules allow. Release refuses a
+block that is not fully allocated, and the kernel turns that into a panic.
+The bitmap of a 64 MiB window takes 512 KiB.
+
+The bookkeeping is safe Rust that never touches the memory it describes,
+so host tests cover alignment, exhaustion, reuse, in-place resizing and
+20,000 random operations against a model. The only unsafe code is the
+[GlobalAlloc adapter](../kernel/heap.rs). One CPU runs RealOS, and only the
+foreground allocates. Interrupt handlers do bounded work and must never
+allocate. A busy flag turns any reentry into a panic before a second
+reference to the allocator state can exist. The crash reporter never
+allocates, so it still works when the heap is full or corrupt. An
+infallible allocation that fails ends in that report. Code that can run
+out of memory in normal use, such as the editor, must use fallible
+reservation instead.
+
+The window is mapped with 4 KiB pages because pool frames are rarely
+contiguous. Every new entry replaces a not-present one, which the CPU never
+caches, so no TLB flush is needed (Intel SDM vol. 3, section 4.10.4.3).
+`protect` checks both guards. The crash tests write one byte past the
+window and request an allocation larger than the heap.
+
+## Editing and storage
+
+The shell owns one [RAM file store](../src/files.rs) for the boot. Saved
+files and the open document are heap buffers of up to 1 MiB. The
+[editor](../kernel/notepad.rs) works on an independent draft.
+Saving replaces the stored copy. Discarding a draft leaves the last save
+intact.
+
+Every allocation in this path is fallible. Typing doubles a document's
+buffer up to the limit and falls back to growing by one byte, so a nearly
+full heap still accepts text until it is exhausted. A refused key leaves the
+draft unchanged and says so. Saving prefers an exact-size copy. RAM-only
+saves can reuse the old buffer when memory is short. Disk saves need
+the old buffer for rollback. A failed first save lists nothing. Opening a file
+that cannot be copied leaves the shell where it was. Host tests rehearse
+each case with a test allocator that refuses large requests on one thread.
+The [data disk](#data-disk) keeps these save and cancel semantics. The
+editor title, `ls` and the restart and shutdown confirmations show the
+storage type, so a RAM save cannot be mistaken for a durable one.
+
+The document tracks the cursor row and the byte offset of its line.
+Crossing a newline updates both. Painting starts a screenful or less
+above that line, so a keystroke near the end of a long note no longer
+scans every preceding row. Inserting in the middle can still move up to
+1 MiB. The editor widens the line numbers as needed and keeps the save
+state visible when a path is wider than the screen. `cat` mirrors the
+whole file to serial and skips drawing lines that will scroll offscreen.
+
+### Directories and paths
+
+[src/path.rs](../src/path.rs) only parses text. It splits a path into
+steps (a name, `.` or `..`), notes whether it starts at the root or ends
+with a slash, and checks every name before anything is looked up. The store
+resolves the steps against its own tree. With no links, `..` always means
+the parent and the root is its own parent, so resolving step by step is
+exact.
+
+The tree is one table of nodes. Each node holds its name, its parent's
+index and either a directory marker or the file's text. The root has no
+node. Removing an entry marks its slot free for reuse, so the indices of
+live entries never change. Only empty directories can be removed, so every
+live node's parent is the root or a live directory. The table has no
+pointers between nodes, which keeps it simple to write to disk in step 6.
+Lookups scan the whole table. The cap of 1,024 entries bounds that work,
+and 16 levels of nesting bound the walk that prints a path.
+
+The store also owns the current directory. `rm` refuses that directory,
+and each of its ancestors contains it, so the index stays valid without the
+shell's help. New entries are checked before anything changes: the parent
+exists and is a directory, the name is free, the caps allow it and the node
+table can grow. A failed `mkdir` or save leaves the tree as it was. Opening
+a new file creates nothing until it is saved, so canceling an edit leaves
+no trace. Listings put directories first and sort by name. They allocate
+their result fallibly and report when memory is short.
+
+The prompt shows the current directory's name, which is at most 24
+characters, and `pwd` prints the full path. The longest absolute file path
+has 16 directories, a filename and 17 slashes, or 425 bytes. The shell
+leaves room for that path and the longest path command. It cancels any
+line that overflowed and excludes it from history. Silently accepting a
+prefix could let `rm` delete a different entry. Error messages are fixed
+strings, so they never need memory.
+
+## Data disk
+
+Step 6 of the roadmap keeps files on a disposable virtual disk in QEMU.
+The owner can format a disk, save notes, power off and read them in a
+new QEMU process.
+
+### Choices
+
+- **NVMe.** The Dell's SSD is an NVMe 1.4 drive. QEMU emulates NVMe, so
+  this driver can grow into the one the [installation](ROADMAP.md#installing-on-the-dells-ssd)
+  needs. A virtio disk would have been simpler but would have been thrown away.
+- **Only QEMU's controller.** This step drives PCI ID `1b36:0010` alone.
+  After Identify Controller, the driver requires the launcher's
+  `realos-data` serial before accessing the namespace. The launcher
+  checks for a separate regular image and creates it exclusively if missing.
+  `disk` lists any other NVMe controller, including the Dell's, and the
+  driver never maps or resets it. The installation steps remove this
+  interlock deliberately, after a read-only test on the Dell.
+- **Legacy PCI configuration ports.** Mechanism #1 (`0xCF8` and `0xCFC`)
+  reaches the first 256 bytes of every function on q35, i440fx and the
+  Dell, and it needs no mapping. That covers the header and BARs. Use ACPI
+  MCFG when a driver needs extended capabilities such as MSI-X. The scan
+  visits every device on every bus, and functions 1-7 only behind
+  multi-function devices: 8,192 reads at most.
+- **Polling.** One command at a time, from the foreground, with legacy
+  interrupts masked in the command register and MSI left off. No new
+  interrupt route is needed and interrupt handlers stay unchanged.
+- **The whole tree on the disk.** The roadmap suggested mounting the
+  disk at `/disk` and keeping everything else in RAM. Persisting the whole
+  tree is simpler and matches the installed end state, where everything
+  lives on the SSD. The editor title, `ls` and the confirmations show the
+  storage type instead of the path.
+
+### Driver
+
+[kernel/disk.rs](../kernel/disk.rs) maps two register pages uncached in
+the device window above the APIC pages, with an unmapped page after them.
+The BAR must be firmware-assigned, page-aligned, within the CPU's physical
+address width and outside every memory map entry other than reserved ones.
+OVMF places QEMU's at 512 GiB. Doorbells for queues 0 and 1 must fit the
+two pages.
+
+It takes 21 frames from the pool for the boot: four queue pages, a 64 KiB
+bounce buffer and one PRP list page that permanently lists bounce pages
+1-15. Data is copied through the bounce buffer, so heap buffers never need
+physical addresses. The driver requires the NVM command set, 4 KiB memory
+pages, a namespace without metadata and sectors of 512 to 4,096 bytes.
+Transfers respect MDTS.
+
+Each command is written to its queue entry, fenced, then announced with
+the doorbell. The driver polls the completion's phase bit for up to five
+seconds. A timeout or a mismatched command identifier stops the driver
+until a controller reset. Even preparing a write is forbidden while an
+earlier command could still be using the bounce buffer. An error status
+fails only that request. Every save ends with a Flush command to account
+for volatile write caches. Before a restart or power-off, the driver requests a normal NVMe
+shutdown and waits up to five seconds. If the restart or power-off fails,
+it resets the controller and the shell carries on.
+
+### Format
+
+[src/store.rs](../src/store.rs) is RealOS's own format with 4 KiB blocks.
+Blocks 0 and 1 are the headers of two equal slots that follow them. A
+header holds a magic value, version, slot number, sequence number, snapshot
+length, slot size and two CRC-32C checksums, one for the snapshot and one
+for the header itself. A save writes the whole tree into the slot that the
+newest header does not use and flushes. Only then does it write that
+slot's header with the next sequence number, and it flushes again. Loading
+takes the newest header whose two checksums match. A power cut or a failed
+write at any point therefore leaves the previous save complete.
+
+A slot holds at most 128 MiB, twice the largest heap, so a volume ends at
+256 MiB and 8 KiB however large the disk is. Probing reads only the two
+header blocks and the snapshots they describe. Two zero header blocks mean
+`Unformatted`. Formatting requires confirmation and checks the entire
+disk for zeros, including an odd trailing block. Disks over 256 MiB plus
+8 KiB cannot be formatted, keeping this foreground scan bounded. Disks
+under 1 MiB are `TooSmall`. Foreign data or an unsupported checksummed
+version in either header blocks a writable mount even if the other header
+is valid. Conflicting slot sizes or no complete RealOS snapshot mean
+`Damaged`. Loading checks the CRC again on the bytes decoded into files.
+An exhausted sequence number stops a save before any write.
+
+The snapshot is the node table as it stands, free slots included, so
+parent indices need no translation. `restore()` checks every invariant the
+store relies on: names, parents, depth, unique names, sizes and printable
+text. Damaged data that passes its checksum still cannot break the store
+or the editor's ASCII assumption.
+
+### Write-through
+
+[kernel/storage.rs](../kernel/storage.rs) writes the whole tree as the
+next snapshot and reports success only after the final flush. The editor
+stages one file at a time. If writing fails, the previous RAM copy is
+restored or the new entry removed, and the draft stays open for retry.
+Later saves exclude discarded drafts. A final flush error
+leaves the disk outcome uncertain because the new header may already
+have reached the device. Failed writes after `mkdir` or `rm` keep the
+change in RAM. `ls`, `disk` and the power confirmations warn until a
+later write succeeds.
+
+### Verification
+
+Host tests cut power after every write and every flush of a save, then
+keep several subsets of the cached writes. Each case loads exactly the old
+or the new tree. Other host tests cover damaged headers and data,
+foreign, tiny and full disks, exhausted memory, malformed snapshots, PCI
+scanning and BAR decoding, NVMe structures and queue phases.
+
+`make smoke` runs the cold-boot test in separate QEMU processes using
+a temporary image under `target/`. It checks that discarded edits stay
+out of later saves. QEMU's `blkdebug` driver fails every write, or only
+the header writes after the new snapshot is on the disk. The test damages
+the newest snapshot, then both. It also boots disks holding random data,
+data past the headers, and too few blocks. The host compares image hashes
+wherever RealOS must not write. Probes also passed with 4 KiB sectors and
+on the i440fx machine.
+
+Real hardware and transfers with an MDTS below 64 KiB still need testing.
+QEMU checks that a controller with the wrong serial is refused. Host
+tests cover PCI scanning and filtering for other vendors.
+
+## Project stewardship
+
+Keep the name RealOS. Agents may revise these choices with evidence and a
+short explanation of the tradeoff. Use reviewed crates, C, assembly and
+firmware where useful. Study existing drivers and preserve provenance when
+reusing code. The public [repository](https://github.com/esotericode/realoperatingsystem)
+begins with the reviewed source and documentation. The project has no
+license of its own yet. Preserve third-party notices and keep machine-specific
+identifiers local.

@@ -1,0 +1,91 @@
+"""Check injected faults, CPU entry stacks and regular-kernel failures."""
+import re
+import shutil
+import subprocess
+import time
+
+from smoke import Machine, TARGET
+
+ROOT = TARGET / "diagnostics"
+ELF = ROOT / "x86_64-unknown-none/release/realos"
+CASES = {
+    "page": ("Page fault    /    vector 14", "Failed to read", "0x0000000000000000   (CR2)"),
+    "stack": ("Kernel stack guard hit", "Failed to write", "Page fault (IST 2)"),
+    "double": ("Double fault    /    vector 8", "Double fault (IST 1)", "Last CR2"),
+    "write": ("Failed to write memory. Permission denied.", "Page fault (IST 2)"),
+    "tables": ("Failed to write memory. Permission denied.", "Page fault (IST 2)"),
+    "execute": ("Failed to execute memory. Permission denied.", "Page fault (IST 2)"),
+    "alias": ("Failed to read memory. Page not mapped.", "Page fault (IST 2)"),
+    "heap": ("Failed to write memory. Page not mapped.", "Page fault (IST 2)"),
+    "oom": ("Rust kernel panic", "memory allocation of 1073741824 bytes failed"),
+    "invalid": ("Invalid instruction    /    vector 6", "could not execute"),
+    "early": ("Rust kernel panic", "Console has not started yet", "kernel/crash.rs"),
+    "panic": ("Rust kernel panic", "Diagnostic test panic", "kernel/crash.rs"),
+}
+
+
+def test(case, expected):
+    image = ROOT / f"{case}.img"
+    config = ROOT / "limine.conf"
+    shutil.copyfile(TARGET / "realos.img", image)
+    config.write_text((TARGET / "limine.conf").read_text() + f"    cmdline: {case}\n")
+    for src, dest in ((ELF, "realos.elf"), (config, "limine.conf")):
+        subprocess.run(["mcopy", "-o", "-i", image, src, f"::/{dest}"], check=True)
+
+    try:
+        stage = "Console setup" if case == "early" else "Interactive shell"
+        check_report(case, image, ELF, "q35", stage, expected)
+    finally:
+        image.unlink(missing_ok=True)
+
+
+def check_report(case, image, elf, machine, stage, expected):
+    vm = Machine(image, ROOT / f"{case}.log", machine=machine)
+    try:
+        if case == "nmi":
+            vm.until("ready\n", timeout=25)
+            vm.do("inject-nmi")
+        deadline = time.monotonic() + 25
+        while "REPORT COMPLETE" not in vm.log():
+            if vm.process.poll() is not None or time.monotonic() > deadline:
+                raise RuntimeError(vm.log())
+            time.sleep(.04)
+        report = vm.log().split("REALOS HALTED\n")[-1]
+        for token in (*expected, stage, "Photograph this screen"):
+            assert token in report, report
+        notes = subprocess.check_output(["readelf", "-n", elf], text=True)
+        digest = re.search(r"Build ID: ([0-9a-f]{16})", notes)[1]
+        assert digest in report, "crash report has the wrong build ID"
+        if case in ("stack", "write", "tables"):
+            symbols = subprocess.check_output(["nm", "-n", elf], text=True)
+            name, delta = {"stack": ("kernel_bottom", -8), "write": ("text_start", 0),
+                           "tables": ("tables_start", 0)}[case]
+            symbol = re.search(r"^([0-9a-f]+) . " + name + "$", symbols, re.M)[1]
+            assert f"Address   {int(symbol, 16) + delta:#018x}" in report, report
+        if case in ("page", "invalid", "stack", "write", "tables", "alias"):
+            rip = re.search(r"RIP  (0x[0-9a-f]{16})", report)[1]
+            location = subprocess.check_output(["addr2line", "-e", elf, rip], text=True).strip()
+            assert "kernel/crash.rs:" in location, location
+            print(f"{case} at {rip} ({location})", flush=True)
+        first = vm.pixels(f"crash-{case}")
+        assert bytes.fromhex("ff897c") in first[0], "missing crash headline"
+        assert bytes.fromhex("ffcc89") in first[1], "missing recovery hint"
+        vm.key("ret")
+        assert first == vm.pixels(), "halted screen changed"
+        print(f"{case} report passed", flush=True)
+    finally:
+        vm.close()
+
+
+if __name__ == "__main__":
+    for name, checks in CASES.items():
+        test(name, checks)
+
+    # Remove real emulated devices, without fault-test code in the kernel.
+    normal = TARGET / "x86_64-unknown-none/release/realos"
+    check_report("no-keyboard", TARGET / "realos.img", normal, "q35,i8042=off",
+                 "i8042 keyboard setup", ("i8042 status port unavailable (0xff)",))
+    check_report("no-timer", TARGET / "realos.img", normal, "q35,pit=off",
+                 "Timer setup", ("No timer ticks via",))
+    check_report("nmi", TARGET / "realos.img", normal, "q35",
+                 "Interactive shell", ("Non-maskable interrupt", "NMI (IST 3)"))

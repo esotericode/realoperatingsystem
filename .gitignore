@@ -1,0 +1,15 @@
+# Machine-specific reports and raw hardware dumps
+/HARDWARE.md
+/raw/
+
+# Rust build output
+/target/
+
+# Python test runner
+__pycache__/
+
+# Optional project-local development tools
+/.tools/
+
+# Local image numbering persists across cargo clean
+/.realos-build

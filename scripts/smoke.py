@@ -136,8 +136,8 @@ class Machine:
 
 def files(vm):
     vm.command("ls", "No files. Try edit notes.txt")
-    vm.command("edit", "Editor opened")
-    blank = vm.pixels()
+    vm.command("edit", "Editor opened new file")
+    blank = vm.pixels("editor-new")
     note = "Field notes\n\nThe stars move faster when I press Space.\nNext stop is the Dell."
     vm.type(note)
     assert vm.pixels("editor") != blank
@@ -155,8 +155,14 @@ def files(vm):
     vm.pixels("discard")
     offset = len(vm.log())
     vm.key("esc")
-    vm.until("Editor closed", offset)
+    vm.until("Editor closed\nDiscarded unsaved changes to notes.txt.\n", offset)
     vm.command("cat notes.txt", "$ cat notes.txt\n" + note + "\n")
+    # Closing a new file without typing says that nothing was created.
+    vm.command("edit nothing.txt", "Editor opened new file")
+    offset = len(vm.log())
+    vm.key("esc")
+    vm.until("Editor closed\nNothing saved. nothing.txt was not created.\n", offset)
+    vm.command("cat nothing.txt", "No such file or directory.")
     vm.command("edit notes.txt", "Editor opened")
     vm.key("end")
     vm.type(" 2")
@@ -220,13 +226,20 @@ def directories(vm):
     heading = width * 2 * cell * 3
     offset = len(vm.log())
     vm.type_fast("edit " + "./" * 110 + "test.txt\n")
-    vm.until("Editor opened", offset)
-    clean_title = vm.pixels()[0][:heading]
+    vm.until("Editor opened new file", offset)
+    new_title = vm.pixels()[0][:heading]
     vm.type("xy")
-    assert vm.pixels()[0][:heading] != clean_title, "long path hid the unsaved marker"
+    unsaved = vm.pixels()[0][:heading]
+    assert unsaved != new_title, "long path hid the unsaved marker"
     vm.key("ctrl", "s")
     vm.until("Saved 2 bytes in RAM", offset)
-    assert vm.pixels()[0][:heading] == clean_title
+    saved = vm.pixels()[0][:heading]
+    assert saved not in (new_title, unsaved), "long path hid the saved state"
+    vm.type("z")
+    assert vm.pixels()[0][:heading] == unsaved
+    vm.key("ctrl", "s")
+    vm.until("Saved 3 bytes in RAM", offset)
+    assert vm.pixels()[0][:heading] == saved
     vm.key("esc")
     vm.until("Editor closed", offset)
     vm.command("rm test.txt", "Removed from RAM.")
@@ -268,13 +281,13 @@ def directories(vm):
     vm.key("n")
     vm.until("Restart canceled.")
     # A canceled edit creates nothing.
-    vm.command("edit draft.txt", "Editor opened")
+    vm.command("edit draft.txt", "Editor opened new file")
     vm.type("never saved")
     vm.key("esc")
     vm.until("Confirm discard")
     offset = len(vm.log())
     vm.key("esc")
-    vm.until("Editor closed", offset)
+    vm.until("Editor closed\nDiscarded. draft.txt was not created.\n", offset)
     offset = len(vm.log())
     vm.command("ls", "/notes    in RAM, lost on reboot\n2026/\n")
     vm.command("cd 2026")
@@ -745,11 +758,12 @@ def cold_boot(disk):
         offset = len(vm.log())
         vm.key("ctrl", "s")
         vm.until("[disk] save failed: the disk reported an error", offset)
+        vm.until("Not saved: the disk reported an error", offset)
         vm.pixels("disk-write-failed")
         vm.key("esc")
         vm.until("Confirm discard", offset)
         vm.key("esc")
-        vm.until("Editor closed", offset)
+        vm.until("Editor closed\nDiscarded unsaved changes to notes/journal.txt.\n", offset)
         assert read_back(vm, "notes/journal.txt") == entry + more, "discarded draft leaked into RAM"
         vm.command("ls", "/    on the disk, last write failed\n")
         vm.command("mkdir later", "Disk write failed: the disk reported an error. The change is in RAM only.\n")

@@ -60,6 +60,48 @@ impl Write for Line {
     }
 }
 
+/// The footer: a message with an optional reason, then key hints.
+#[derive(Clone, Copy)]
+struct Status {
+    text: &'static str,
+    reason: &'static str,
+    keys: &'static str,
+    warning: bool,
+}
+impl Status {
+    const fn note(text: &'static str, keys: &'static str) -> Self {
+        Self {
+            text,
+            reason: "",
+            keys,
+            warning: false,
+        }
+    }
+    const fn warn(text: &'static str, reason: &'static str, keys: &'static str) -> Self {
+        Self {
+            text,
+            reason,
+            keys,
+            warning: true,
+        }
+    }
+    fn write(&self, w: &mut dyn Write) -> fmt::Result {
+        w.write_str(self.text)?;
+        if !self.reason.is_empty() {
+            write!(w, ": {}", self.reason)?;
+        }
+        if !self.keys.is_empty() {
+            if !self.text.is_empty() {
+                w.write_str("    ")?;
+            }
+            w.write_str(self.keys)?;
+        }
+        Ok(())
+    }
+}
+const EDIT_KEYS: &str = "Ctrl+S  Save    Esc  Close";
+const HELP: Status = Status::note("", EDIT_KEYS);
+
 struct Width(usize);
 impl Write for Width {
     fn write_str(&mut self, s: &str) -> fmt::Result {
@@ -121,15 +163,7 @@ impl View {
         }
     }
 
-    fn paint(
-        &mut self,
-        v: &mut Video,
-        name: &str,
-        doc: &Document,
-        durable: bool,
-        status: &str,
-        warning: bool,
-    ) {
+    fn paint(&mut self, v: &mut Video, name: &str, doc: &Document, place: Place, status: Status) {
         let (row, column) = doc.position();
         let height = self.rows - 4;
         self.top = self.top.min(row).max((row + 1).saturating_sub(height));
@@ -141,14 +175,16 @@ impl View {
             .min(column)
             .max((column + 1).saturating_sub(width));
         let mut title = Line::new();
-        let (state, color) = match (doc.dirty, durable) {
-            (true, _) => ("Unsaved", Style::Notice),
-            (false, true) => ("Disk", Style::Accent),
-            (false, false) => ("RAM", Style::Accent),
+        // A clean file that was never saved exists nowhere yet.
+        let (state, color) = match (doc.dirty, place.created, place.durable) {
+            (true, _, _) => ("Unsaved", Style::Notice),
+            (false, false, _) => ("New", Style::Dim),
+            (false, true, true) => ("Disk", Style::Accent),
+            (false, true, false) => ("RAM", Style::Accent),
         };
         // Reserve space for the state and the storage note before fitting
         // the ASCII path. Keep the filename visible even at 60 columns.
-        let note = match (durable, self.cols >= 70) {
+        let note = match (place.durable, self.cols >= 70) {
             (true, true) => "Saves go to the data disk",
             (true, false) => "Data disk",
             (false, true) => "Files disappear on reboot",
@@ -187,19 +223,33 @@ impl View {
             self.render(v, i + 2, line);
         }
         let mut footer = Line::new();
-        let style = if warning { Style::Notice } else { Style::Dim };
-        let _ = footer.at(0, style).write_str(status);
+        let style = if status.warning {
+            Style::Notice
+        } else {
+            Style::Dim
+        };
+        let _ = status.write(footer.at(0, style));
         // Measure, then right-align. The editor must not allocate per key.
         let size = doc.byte_len();
         let stats =
             |w: &mut dyn Write| write!(w, "Ln {}  Col {}   {size} bytes", row + 1, column + 1);
+        let mut used = Width(0);
+        let _ = status.write(&mut used);
         let mut width = Width(0);
         let _ = stats(&mut width);
-        if status.len() + 2 + width.0 <= self.cols {
+        if used.0 + 2 + width.0 <= self.cols {
             let _ = stats(footer.at(self.cols - width.0, Style::Dim));
         }
         self.render(v, self.rows - 1, footer);
     }
+}
+
+/// Where the open file is kept, for the title.
+#[derive(Clone, Copy)]
+struct Place {
+    /// Saved at least once, so the store holds a copy.
+    created: bool,
+    durable: bool,
 }
 
 pub fn run(c: &mut Console, kb: &mut Keyboard, storage: &mut Storage, name: &str) {
@@ -211,61 +261,87 @@ pub fn run(c: &mut Console, kb: &mut Keyboard, storage: &mut Storage, name: &str
         }
     };
     let mut view = View::new(&mut c.video);
-    const HELP: &str = "Ctrl+S  Save    Esc  Close";
-    let mut status = if storage.files.read(name).is_err() {
-        "New file    Ctrl+S  Save    Esc  Close"
-    } else {
+    let mut created = storage.files.read(name).is_ok();
+    let mut status = if created {
         HELP
+    } else {
+        Status::note("New file", EDIT_KEYS)
     };
     let mut confirming = false;
-    let mut warning = false;
-    let _ = writeln!(Serial, "Editor opened");
-    loop {
-        let durable = storage.durable();
-        view.paint(&mut c.video, name, &doc, durable, status, warning);
+    let _ = writeln!(
+        Serial,
+        "Editor opened{}",
+        if created { "" } else { " new file" }
+    );
+    let discarded = loop {
+        let place = Place {
+            created,
+            durable: storage.durable(),
+        };
+        view.paint(&mut c.video, name, &doc, place, status);
         let key = hardware::key(kb);
         status = HELP;
-        warning = false;
         if key == Key::Cancel {
             if !doc.dirty || confirming {
-                break;
+                break doc.dirty;
             }
             confirming = true;
-            status = "Esc again to discard    Ctrl+S to save";
-            warning = true;
+            status = Status::warn("Unsaved changes", "", "Esc  Discard    Ctrl+S  Save");
             let _ = writeln!(Serial, "Confirm discard");
             continue;
         }
         confirming = false;
         if key == Key::Save {
             match storage.commit(Some((name, &mut doc))) {
-                Ok(Kept::Ram) => {
-                    status = "Saved in RAM    Esc  Close";
-                    let _ = writeln!(Serial, "Saved {} bytes in RAM", doc.byte_len());
+                Ok(kept) => {
+                    created = true;
+                    let (text, place) = match kept {
+                        Kept::Ram => ("Saved in RAM", "in RAM"),
+                        Kept::Disk => ("Saved on the disk", "on the disk"),
+                    };
+                    status = Status::note(text, "Esc  Close");
+                    let _ = writeln!(Serial, "Saved {} bytes {place}", doc.byte_len());
                 }
-                Ok(Kept::Disk) => {
-                    status = "Saved on the disk    Esc  Close";
-                    let _ = writeln!(Serial, "Saved {} bytes on the disk", doc.byte_len());
-                }
+                // The disk refused the write. The draft stays open and
+                // unsaved, and the store keeps the previous save.
                 Err(e) if storage.last_error() == Some(e) => {
-                    status = "Disk write failed. Draft open.    Ctrl+S  Retry";
-                    warning = true;
+                    status = Status::warn("Not saved", e, "Ctrl+S  Retry");
+                    let _ = writeln!(Serial, "Not saved: {e}");
                 }
                 Err(e) => {
-                    status = e;
-                    warning = true;
+                    status = Status::warn(e, "", "");
+                    let _ = writeln!(Serial, "Not saved: {e}");
                 }
             }
         } else if let Err(refused) = doc.edit(key) {
-            status = match refused {
-                Refused::Full => "File full    1 MiB maximum",
-                Refused::OutOfMemory => "Out of memory    Text unchanged",
-            };
-            warning = true;
+            status = Status::warn(
+                match refused {
+                    Refused::Full => "File full. The limit is 1 MiB.",
+                    Refused::OutOfMemory => "Out of memory. Text unchanged.",
+                },
+                "",
+                "",
+            );
         }
-    }
+    };
     c.backdrop();
     let _ = writeln!(Serial, "Editor closed");
+    // Say what happened to the file whenever the editor did not.
+    match (discarded, created) {
+        (true, true) => c.styled(
+            Ink::Dim,
+            format_args!("Discarded unsaved changes to {name}.\n"),
+        ),
+        (true, false) => c.styled(
+            Ink::Dim,
+            format_args!("Discarded. {name} was not created.\n"),
+        ),
+        (false, false) => c.styled(
+            Ink::Dim,
+            format_args!("Nothing saved. {name} was not created.\n"),
+        ),
+        (false, true) => {}
+    }
 }
 
 /// List a directory, or one file with its directory.

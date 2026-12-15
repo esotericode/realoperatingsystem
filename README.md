@@ -4,21 +4,20 @@ RealOS is a hobby OS written in Rust for x86-64 UEFI computers.
 The shell opens in a clean text console.
 Type `sky` to see the mountain observatory or `flight` to fly through the stars.
 
-**Latest Dell test — `v0.1.5-b0022`.** The Latitude 5520 booted from USB.
-The owner reported responsive typing, comfortable text, successful basic
-file edits and directory operations, and a working reboot. **Shutdown
-remains open.** RealOS reported an ACPI error and returned to the shell.
-`v0.1.6-b0023` fixes the firmware reader behind that error and waits
-for a physical test.
-See the [hardware record](docs/DESIGN.md#hardware-record) and the
-[next hardware check](docs/ROADMAP.md#pending-hardware-session).
+**Latest Dell test — `v0.1.6-b0023`.** The Latitude 5520 booted from USB,
+and the owner reported that `shutdown` powered it off. The earlier b0022
+test confirmed responsive typing, comfortable text, file edits, directories
+and `reboot`. See the [hardware record](docs/DESIGN.md#hardware-record).
+**v0.2.0** collects these into a release, `v0.2.0-b0026`. It needs no new
+Dell test, but the [optional check](docs/ROADMAP.md#pending-hardware-session)
+covers the editor's new messages.
 
 On the Dell, the shell, editor and files run entirely in RAM. **Files last
 for one boot.** In QEMU, `make disk-run` adds a virtual NVMe data disk, and
-saved notes survive a power-off. In QEMU, `reboot` and `shutdown` end the session
+saved notes survive a power-off. `reboot` and `shutdown` end the session
 after asking, and `date` reads the firmware clock. Notes can grow to 1 MiB
-on the kernel heap and live in directories. The [v0.2.0 plan](docs/ROADMAP.md)
-continues with editor polish.
+on the kernel heap and live in directories. The [roadmap](docs/ROADMAP.md)
+continues toward installing RealOS on the Dell's SSD.
 
 **Continuing development?** Start with [AGENTS.md](AGENTS.md) for project
 goals, engineering decisions, verification and build numbering. All
@@ -86,11 +85,14 @@ limit, Enter cancels the command. Press Esc to start over.
 
 ## Write a note
 
-1. Type `edit` and press Enter. Type a few lines. Use the arrows, Home, End,
-   Delete and Backspace to edit. Long lines scroll horizontally. The title
-   shortens long paths from the left to keep the filename and save state visible.
-2. Press Ctrl+S to save, then Esc to return to the shell. If you
-   have unsaved changes, Esc asks for a second press to discard them.
+1. Type `edit` and press Enter. The title shows `New` until the first
+   save. Type a few lines. Use the arrows, Home, End, Delete and Backspace
+   to edit. Long lines scroll horizontally. The title shortens long paths
+   from the left to keep the filename and save state visible.
+2. Press Ctrl+S to save. The title changes from `Unsaved` to `RAM`, or to
+   `Disk` with a data disk. Press Esc to return to the shell. If you have
+   unsaved changes, Esc asks for a second press to discard them, and the
+   shell confirms the discard.
 3. Run `ls`, then `cat notes.txt`. Run `edit` again to continue.
 
 **Without a data disk, saved files vanish when the VM exits, crashes or

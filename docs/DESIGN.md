@@ -69,6 +69,7 @@ explains how to match a report, source commit, image and kernel ELF.
 | v0.1.0 · `480bae3ccfe26524` | The hardware report worked. The shell panicked on the clear FADT keyboard flag before sending any keyboard commands. Timer setup comes later, so zero ticks was expected. |
 | **v0.1.1-b0003** · `60a64608ca81b4e5` | The owner reported a successful USB boot and success with everything they tried. This is the working baseline, tagged at `1bc8cdf` in the original local history. The owner did not itemize the commands or interrupt mode tested. |
 | **v0.1.5-b0022** · `b6edff57a104614f` | The December 15, 2026 USB test reached the hardware report and interactive shell. The owner confirmed a successful reboot. Shutdown returned to the prompt. |
+| **v0.1.6-b0023** · `f186a11c870b885c` | The owner ran `shutdown` from USB and reported that the laptop appeared to power off. This is the first Dell test of the S5 register writes. No photos or `Power off` line were recorded. |
 
 **Owner feedback on b0022.** Editing files, creating directories and
 removing items worked in a brief trial. The owner especially liked the
@@ -296,7 +297,8 @@ report the failure with the RAM files intact.
 RealOS cannot run `_PTS` or other AML, and it leaves general-purpose
 events alone. The SCI is never routed. A stray interrupt on an unmasked
 vector is still a fatal report. QEMU ignores these differences. Physical
-firmware may behave differently. The Dell has yet to reach the S5 writes.
+firmware may behave differently. On b0023 the owner reported that the Dell
+appeared to power off, so its firmware accepts this sequence without `_PTS`.
 
 **Fixed after b0022.** The Dell reported `No ACPI power-off: \_S5 element
 is not a constant.` before asking for confirmation. The earlier reader
@@ -306,8 +308,8 @@ operand. Four public DSDTs failed the same way: three from the Latitude
 ([linuxhw/ACPI at d6d30c6](https://github.com/linuxhw/ACPI/tree/d6d30c6ef6f45506567f25a302c64f009d8f5f4e/Notebook/Dell/Latitude)).
 All four use the named and called operands above before `\_S5`. The new
 reader gives sleep type 7 for each, in about 0.35 ms on the development
-host. The 5520's own table has not been replayed. The next physical test
-confirms it.
+host. The 5520's own table has not been replayed, but b0023 powered the
+Dell off.
 
 QEMU covers q35 (ICH9, 64-bit register blocks) and i440fx (PIIX4, a
 revision 1 FADT with 32-bit blocks). OVMF hands off in ACPI mode. The
@@ -409,6 +411,15 @@ each case with a test allocator that refuses large requests on one thread.
 The [data disk](#data-disk) keeps these save and cancel semantics. The
 editor title, `ls` and the restart and shutdown confirmations show the
 storage type, so a RAM save cannot be mistaken for a durable one.
+
+The editor's title shows one state: `New` until a file's first save, then
+`Unsaved` after any edit, or `RAM` or `Disk` once saved. The footer gives a
+message, an optional reason and key hints in `Key  Action` form. A failed
+disk write keeps the draft open and unsaved and names the driver's or the
+format's reason, such as `disk full`. When the editor closes after a discard,
+or without ever saving a new file, the shell prints one dim line about the
+file. A normal close prints nothing, because the footer already reported
+the save.
 
 The document tracks the cursor row and the byte offset of its line.
 Crossing a newline updates both. Painting starts a screenful or less

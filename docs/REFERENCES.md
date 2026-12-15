@@ -177,7 +177,8 @@ before running Make. Never lower it.
 `target/realos.img` and `target/realos-usb.img` point to the most recent
 ordinary and USB images respectively. They can refer to different builds.
 Archive the numbered files outside `target/` with the commit, checksums
-and test notes. Use the matching ELF even if a newer one has the same
+and test notes. The owner's checkout keeps one folder per label in a
+`realos-builds/` folder beside it, starting with b0022. Use the matching ELF even if a newer one has the same
 source version.
 
 ## Capturing a fault

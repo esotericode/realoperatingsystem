@@ -1,29 +1,28 @@
 # RealOS roadmap
 
-**Next task — confirm Dell shutdown with v0.1.6-b0023, then finish
-editor polish.**
+**Next task — read a partition table from a virtual NVMe drive, read-only.**
 
-The goal for **v0.2.0** is to write a note, turn off the virtual machine,
-start it again and read the same note. That now works in QEMU. Step 7
-remains.
+**v0.2.0 is complete.** In QEMU, the owner can write a note, turn off the
+virtual machine, start it again and read the same note. On the Dell, the
+owner confirmed `reboot` and reported that `shutdown` powered it off. The
+next milestone prepares the
+[installation on the Dell's SSD](#installing-on-the-dells-ssd), starting
+with read-only steps.
 
 ## Starting point
 
 The [Dell baseline](DESIGN.md#hardware-record) is `v0.1.1-b0003`.
-RealOS boots to an interactive shell in QEMU. The owner has confirmed a
-successful physical USB boot on the Latitude 5520. The [README](../README.md)
-lists the commands that work today. `reboot` [restarts](DESIGN.md#restart)
-the Dell. In QEMU, `shutdown` [powers off](DESIGN.md#power-off) after
-confirmation. On the Dell, b0022 refused shutdown because of an AML reader
-bug. b0023 fixes it and awaits a physical test.
+RealOS boots to an interactive shell in QEMU. The owner has booted it from
+USB on the Latitude 5520 several times. The [README](../README.md) lists
+the commands that work today. `reboot` [restarts](DESIGN.md#restart) and
+`shutdown` [powers off](DESIGN.md#power-off) the Dell after a confirmation.
 `date` reads the [firmware clock](DESIGN.md#date-and-time). Documents of up
 to 1 MiB live on the [kernel heap](DESIGN.md#kernel-heap), in
 [directories](DESIGN.md#directories-and-paths) navigated with paths. In
 QEMU, a virtual NVMe [data disk](DESIGN.md#data-disk) keeps them across a
-power-off. On the Dell, files stay in RAM for one boot. The [hardware record](DESIGN.md#hardware-record) covers the partial Dell test.
-There is no user process yet. USB
-boot uses UEFI and Limine. Native USB storage is a separate future driver
-project.
+power-off. On the Dell, files stay in RAM for one boot. There is no user
+process yet. USB boot uses UEFI and Limine. Native USB storage is a
+separate future driver project.
 
 The order below is a working plan. A new owner request or an engineering
 dependency can change it. Keep each step small enough to demonstrate and
@@ -31,60 +30,75 @@ test independently. Record major choices in [DESIGN.md](DESIGN.md).
 
 ## Next task
 
-Step 7 asks the editor to show the active path, storage type, unsaved
-state and save result, and to keep the draft when a save fails. Most of
-this is already in place and tested in QEMU:
+Installation step 1: list the partitions of a virtual NVMe drive without
+writing to it. Erasing the Dell's SSD is a later owner decision. Nothing
+in this step may write to any drive.
 
-- The title shows the path, shortened from the left when it is long, and
-  `RAM`, `Disk` or `Unsaved`. The right side names where saves go.
-- The footer reports each save and its result. A failed disk write keeps
-  the draft marked `Unsaved` and offers Ctrl+S to retry.
-- The smoke test reopens, revises and discards edits in RAM and on the
-  data disk. It also checks that discarding after a failed save restores
-  the previous text in RAM and that a cold boot loads the saved revision.
+**Where to begin**
 
-**What remains**
+1. Put a GPT reader in `src/` with host tests, beside
+   [src/store.rs](../src/store.rs). Check the protective MBR, the primary
+   header at LBA 1 (signature, revision, header CRC-32, entry size and
+   count, entry-array CRC-32) and the backup header at the last LBA. List
+   used entries with type GUID, name and LBA range. GPT uses the IEEE
+   CRC-32, not the CRC-32C of RealOS's own format. Reject overlaps and
+   entries outside the usable range. Reading a damaged table must never
+   panic.
+2. Give [kernel/disk.rs](../kernel/disk.rs) a read-only mode in which
+   Write and Flush fail in the driver itself. Open any drive other than
+   the RealOS data disk in this mode. Keep the interlock that drives only
+   QEMU's controller (`1b36:0010`) for this step.
+3. Show the partitions in `disk`. Attach a copy of the numbered USB image,
+   which is already GPT with an EFI system partition, as a second NVMe
+   drive, for example with a new `REALOS_DRIVE` launcher variable. The
+   boot image itself stays in snapshot mode.
 
-1. The owner liked the current size and appearance and reported that basic
-   editing worked. Preserve those defaults. A detailed review of save
-   messages, key hints and unsaved changes remains open.
-2. Run the [existing checks](../AGENTS.md#verify-the-change), then mark
-   the release **v0.2.0** and deliver a numbered USB build.
+**Decisions to record in DESIGN.md**
+
+- How a read-only drive is selected and how the driver enforces it.
+- Whether the Dell's SSD needs anything beyond step 6's polled driver.
+  Polling needs no MSI-X. The driver reaches PCI configuration space
+  through ports `0xcf8` and `0xcfc`, so ACPI MCFG matters only for
+  extended capabilities. A DRAM-less drive may request a Host Memory
+  Buffer. The host can decline it, at some cost in speed. Step 2 reads
+  the drive's own request.
+
+**Acceptance checks**
+
+- Host tests cover a valid GPT, a damaged primary with a good backup,
+  bad CRCs, overlapping or out-of-range entries, and truncated tables.
+- In QEMU, `disk` lists the USB image's partitions on a second drive, and
+  the image's hash is unchanged afterwards. The data disk and RAM-only
+  boots behave as before.
+- Run the [existing checks](../AGENTS.md#verify-the-change).
 
 ## Pending hardware session
 
-`v0.1.6-b0023` fixes the [shutdown error](DESIGN.md#power-off) from
-`v0.1.5-b0022`. The AML reader stopped at a named `OperationRegion`
-operand before reaching `\_S5`. Four public Latitude 5420 and 5521
-tables now give sleep type 7 on the host. Use the numbered USB image and
-keep its ELF. Record each result with the image number and kernel ID in
-the [hardware record](DESIGN.md#hardware-record).
+`v0.2.0-b0026` is the v0.2.0 release. Nothing in it needs a new Dell test.
+If the owner tries it, record the results with the image number and
+kernel ID in the [hardware record](DESIGN.md#hardware-record).
 
-Displayed kernel ID `f186a11c870b885c`. This build passed all host tests,
+Displayed kernel ID `61831e55829302b5`. This build passed all host tests,
 formatting, Clippy and the QEMU smoke, crash and USB suites.
 
-1. Boot the **hardware check** and photograph it. The `Power off` line
-   should now show a PM1a port and `type 7` instead of an error.
-2. Choose **RealOS shell**, run `shutdown` and press Y. Check that the
-   power light and fan turn off. Photograph any failure message. If the
-   laptop hangs, hold the power button until it turns off.
-3. If `Power off` still reports an error, photograph it. The message now
-   ends with a DSDT offset. Optionally, on the Dell's Linux, save the table
-   with `sudo cat /sys/firmware/acpi/tables/DSDT > dsdt.dat` and copy it to
-   the ignored `raw/` folder in the development checkout. The host
-   [replay test](REFERENCES.md#power-off) can then read that exact table.
+1. Boot the **hardware check** and photograph the `Power off` line. The
+   b0023 test did not record it.
+2. In the shell, run `edit test.txt`. The title should say `New`. Type a
+   line, press Esc twice and check that the shell says `Discarded. test.txt
+   was not created.`
+3. Run `shutdown` and press Y to confirm the power-off again.
 
-## Remaining v0.2.0 work
+## v0.2.0 steps
 
 | Step | What the owner can try | Evidence of completion |
 | --- | --- | --- |
 | 1. Restart | **Done in QEMU.** `reboot` starts a fresh session. | The smoke test restarts four times through the ACPI register and the i8042 and refuses ACPI without a reset register. The owner confirmed reboot on the Dell. |
-| 2. Shutdown | **Done in QEMU.** `shutdown` powers off through ACPI S5. | The smoke test powers off q35 and i440fx from firmware ACPI mode and from legacy mode and checks the guest `SHUTDOWN` event. Host tests cover unsupported and malformed firmware data, named and called operands, and four public Latitude 5420 and 5521 tables. On the Dell, b0022 returned to the shell with an AML error before power-off. b0023 fixes the reader and awaits a physical test. |
+| 2. Shutdown | **Done in QEMU.** `shutdown` powers off through ACPI S5. | The smoke test powers off q35 and i440fx from firmware ACPI mode and from legacy mode and checks the guest `SHUTDOWN` event. Host tests cover unsupported and malformed firmware data, named and called operands, and four public Latitude 5420 and 5521 tables. On the Dell, b0022 returned to the shell with an AML error before power-off. The owner reported that b0023 powered the Dell off. |
 | 3. Date and time | **Done in QEMU.** `date` reads the CMOS clock. | Host tests cover BCD and binary, 12-hour mode, leap days, the century window and invalid fields. QEMU reads a clock started before a leap-day midnight and compares its progress with `uptime`. The Dell displayed a timestamp. Its time zone remains unknown. |
 | 4. Heap | **Done in QEMU.** Notes grow to 1 MiB on the kernel heap. | Host tests cover alignment, exhaustion, reuse, in-place resizing, random operations and failed growth or saves that keep the text. QEMU saves, reopens and frees a 4,590-byte note, and the crash tests hit the heap guard and a failed allocation. The Dell passed guard checks and a 256-frame test. Large notes remain untested there. |
 | 5. Files and directories | **Done in QEMU.** `mkdir`, `cd` and `pwd`, and paths for `edit`, `ls`, `cat` and `rm`. | Host tests cover path parsing, name conflicts, removal rules, the entry and depth caps, a canceled edit and exhaustion that leaves the tree intact. QEMU edits a file by path from another directory, checks the refusals and the restart warning's file count, then removes everything. Basic editing, directory creation and removal worked on the Dell in a brief trial. |
 | 6. Persistence | **Done in QEMU.** `make disk-run`, then `format`, save a note, `shutdown` and read it after the next boot. | Host tests cut power at every write and flush of a save and cover damaged, foreign, tiny and full disks. The cold-boot test below passes in separate QEMU processes, with injected write errors and damaged saves. Only QEMU's NVMe controller is driven. The Dell's SSD stays untouched. |
-| 7. Editor polish | See the active path, storage type, unsaved state and save result. | Reopen the saved file, revise it and discard a later edit. A failed save keeps the editable draft. |
+| 7. Editor polish | **Done in QEMU.** The title shows the path and `New`, `Unsaved`, `RAM` or `Disk`. The footer gives each save's result, and a failed disk write names its reason. The shell says when a discard or an unsaved new file left nothing behind. | Smoke reopens, revises and discards edits in RAM and on the data disk, checks every close message and the title states beside a long path, and confirms that a discarded draft never reaches RAM or the disk. Owner review of the wording on the Dell remains welcome. |
 
 ### Cold-boot test
 
@@ -110,7 +124,8 @@ erase its internal NVMe SSD and make RealOS the only system on it. Nothing
 on the SSD needs to be kept. Development happens on a separate computer.
 The owner decides when it is time. Until then, leave the SSD alone.
 
-Take these steps in order, after v0.2.0. Each one needs the one before it.
+Take these steps in order. Each one needs the one before it. Step 1 is
+the [next task](#next-task).
 
 1. **Read the drive in QEMU.** Step 6's [NVMe driver](DESIGN.md#data-disk)
    already identifies QEMU's drive, reads and writes it and flushes after

@@ -247,17 +247,37 @@ discovery. The shell names the reason and stays usable.
 
 The sleep types come from the `\_S5` package in the DSDT. The DSDT must
 pass its signature, length and checksum checks. RealOS has no AML
-interpreter. [The reader](../src/aml.rs) walks a subset of root declarations
-and up to eight nested root scopes. It skips the bodies of methods,
-conditions, devices, named data buffers and non-root scopes by length.
-It also steps over `External` and `Alias` declarations, which compilers
-commonly emit at the root.
-An earlier byte search could mistake embedded data for a declaration.
-The reader now accepts a literal `Name (_S5, Package)` only at a declaration
-boundary. The element count must match, every element must be an integer
-constant and the first two must fit in three bits. Conflicting declarations,
-unknown root terms and malformed lengths disable shutdown. This can
-exclude otherwise valid firmware. It leaves shell and reboot available.
+interpreter. [The reader](../src/aml.rs) parses the table's structure
+without running any of it. It accepts only a literal `Name (\_S5, Package)`
+defined unconditionally. The element count must match, every element must
+be an integer constant and the first two must fit in three bits. A
+conditional, conflicting or method definition, an unknown term or a
+malformed length disables shutdown. The message names the DSDT offset of
+the term that decided, to compare with a disassembly. This can exclude
+otherwise valid firmware. It leaves shell and reboot available.
+
+To reach the package, the reader must find where every earlier root term
+ends. Most terms carry their length, but some operands do not. The
+Latitude tables size an `OperationRegion` with names, as in
+`OperationRegion (SANV, SystemMemory, SANB, SANL)`, or with a call, as in
+`\_SB.PC00.GMHB () + 0x5000`. A call is encoded as a name followed by its
+arguments, so the reader must know which names are methods. It follows
+ACPICA's table load (`AcpiPsGetNextNamepath` in [psargs.c](https://github.com/acpica/acpica/blob/version-20240827/source/components/parser/psargs.c)).
+A single name searches the enclosing scopes as ACPI 6.6 section 5.3
+describes. A method defined earlier in the table, or declared `External`,
+is a call with its argument count. Any other name is a reference. A method
+with arguments in a target position is refused, although ACPICA would call
+it.
+
+To find a definition, the reader walks the table again up to the
+reference. It enters only scopes whose bytes contain the name and skips
+method bodies, which define nothing while the table loads. A definition
+inside `If`, `Else` or `While` makes the name ambiguous and disables
+shutdown. Operands measured once are reused, so later lookups pass them
+without repeating the work. Discovery runs before the heap and before the
+page-table switch unmaps the tables, so the reader allocates nothing. A
+work budget and a nesting limit bound its time and its use of the 512 KiB
+kernel stack.
 
 The sequence follows ACPI 6.6 sections 16.3.1 and 16.1.7 and the register
 writes of ACPICA's legacy sleep. If `SCI_EN` is clear, require a reversible
@@ -278,13 +298,16 @@ events alone. The SCI is never routed. A stray interrupt on an unmasked
 vector is still a fatal report. QEMU ignores these differences. Physical
 firmware may behave differently. The Dell has yet to reach the S5 writes.
 
-**Open issue from b0022.** The integer reader also emits the `\_S5`
-error for an unrelated `OperationRegion` offset or length. A host replay
-of a recompiled [Latitude 5521 DSDT](https://github.com/linuxhw/ACPI/tree/d6d30c6ef6f45506567f25a302c64f009d8f5f4e/Notebook/Dell/Latitude/Latitude%205521)
-produced the same message. That related model uses named region operands.
-The failing term on the 5520 is still unknown. Next, distinguish region
-operands from sleep package elements and report the DSDT offset. Keep
-rejecting ambiguous sleep types.
+**Fixed after b0022.** The Dell reported `No ACPI power-off: \_S5 element
+is not a constant.` before asking for confirmation. The earlier reader
+accepted only constant region operands and blamed `\_S5` for any other
+operand. Four public DSDTs failed the same way: three from the Latitude
+5420, the 14-inch model of the 5520's generation, and one from the 5521
+([linuxhw/ACPI at d6d30c6](https://github.com/linuxhw/ACPI/tree/d6d30c6ef6f45506567f25a302c64f009d8f5f4e/Notebook/Dell/Latitude)).
+All four use the named and called operands above before `\_S5`. The new
+reader gives sleep type 7 for each, in about 0.35 ms on the development
+host. The 5520's own table has not been replayed. The next physical test
+confirms it.
 
 QEMU covers q35 (ICH9, 64-bit register blocks) and i440fx (PIIX4, a
 revision 1 FADT with 32-bit blocks). OVMF hands off in ACPI mode. The

@@ -87,6 +87,16 @@ encodes AML. See 20.2.3 for integer constants, 20.2.4 for PkgLength and
 with ACPICA's `acpi_hw_legacy_sleep` in [hwesleep.c](https://github.com/torvalds/linux/blob/v6.18/drivers/acpi/acpica/hwesleep.c)
 and address selection in [tbfadt.c](https://github.com/torvalds/linux/blob/v6.18/drivers/acpi/acpica/tbfadt.c).
 
+The AML reader follows [section 5.3](https://uefi.org/specs/ACPI/6.6/05_ACPI_Software_Programming_Model.html)
+for name search and 20.2.5 for the term and operand encodings.
+`AcpiPsGetNextNamepath` in ACPICA's [psargs.c](https://github.com/acpica/acpica/blob/version-20240827/source/components/parser/psargs.c)
+decides which names are calls. [linuxhw/ACPI](https://github.com/linuxhw/ACPI/tree/d6d30c6ef6f45506567f25a302c64f009d8f5f4e/Notebook/Dell/Latitude)
+publishes `acpidump` output from Latitude laptops. Its `.bin` files hold
+each table as hex. To replay a table, save its raw bytes, for example with
+`sudo cat /sys/firmware/acpi/tables/DSDT > dsdt.dat` on Linux, then run
+`REALOS_DSDT=dsdt.dat cargo test --lib aml::tests::replay -- --ignored --nocapture`.
+Keep firmware dumps in the ignored `raw/` folder, never in Git.
+
 ## Clock
 
 The [MC146818A datasheet](https://www.scs.stanford.edu/23wi-cs212/pintos/specs/mc146818a.pdf)

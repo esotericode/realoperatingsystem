@@ -1,6 +1,7 @@
 # RealOS roadmap
 
-**Next task — diagnose the Dell shutdown error from v0.1.5-b0022.**
+**Next task — confirm Dell shutdown with v0.1.6-b0023, then finish
+editor polish.**
 
 The goal for **v0.2.0** is to write a note, turn off the virtual machine,
 start it again and read the same note. That now works in QEMU. Step 7
@@ -12,7 +13,9 @@ The [Dell baseline](DESIGN.md#hardware-record) is `v0.1.1-b0003`.
 RealOS boots to an interactive shell in QEMU. The owner has confirmed a
 successful physical USB boot on the Latitude 5520. The [README](../README.md)
 lists the commands that work today. `reboot` [restarts](DESIGN.md#restart)
-the Dell. In QEMU, `shutdown` [powers off](DESIGN.md#power-off) after confirmation.
+the Dell. In QEMU, `shutdown` [powers off](DESIGN.md#power-off) after
+confirmation. On the Dell, b0022 refused shutdown because of an AML reader
+bug. b0023 fixes it and awaits a physical test.
 `date` reads the [firmware clock](DESIGN.md#date-and-time). Documents of up
 to 1 MiB live on the [kernel heap](DESIGN.md#kernel-heap), in
 [directories](DESIGN.md#directories-and-paths) navigated with paths. In
@@ -50,19 +53,33 @@ this is already in place and tested in QEMU:
 
 ## Pending hardware session
 
-The owner tested `v0.1.5-b0022` on the Latitude 5520. See the
-[recorded results](DESIGN.md#hardware-record). The outstanding failure is
-[ACPI power-off](DESIGN.md#power-off). Locate the failing AML term before
-requesting another physical test. On the next numbered build, capture
-the `Power off` line from `acpi` and any `shutdown` error. If the command
-reaches confirmation, verify that the fan and power light turn off.
+`v0.1.6-b0023` fixes the [shutdown error](DESIGN.md#power-off) from
+`v0.1.5-b0022`. The AML reader stopped at a named `OperationRegion`
+operand before reaching `\_S5`. Four public Latitude 5420 and 5521
+tables now give sleep type 7 on the host. Use the numbered USB image and
+keep its ELF. Record each result with the image number and kernel ID in
+the [hardware record](DESIGN.md#hardware-record).
+
+Displayed kernel ID `f186a11c870b885c`. This build passed all host tests,
+formatting, Clippy and the QEMU smoke, crash and USB suites.
+
+1. Boot the **hardware check** and photograph it. The `Power off` line
+   should now show a PM1a port and `type 7` instead of an error.
+2. Choose **RealOS shell**, run `shutdown` and press Y. Check that the
+   power light and fan turn off. Photograph any failure message. If the
+   laptop hangs, hold the power button until it turns off.
+3. If `Power off` still reports an error, photograph it. The message now
+   ends with a DSDT offset. Optionally, on the Dell's Linux, save the table
+   with `sudo cat /sys/firmware/acpi/tables/DSDT > dsdt.dat` and copy it to
+   the ignored `raw/` folder in the development checkout. The host
+   [replay test](REFERENCES.md#power-off) can then read that exact table.
 
 ## Remaining v0.2.0 work
 
 | Step | What the owner can try | Evidence of completion |
 | --- | --- | --- |
 | 1. Restart | **Done in QEMU.** `reboot` starts a fresh session. | The smoke test restarts four times through the ACPI register and the i8042 and refuses ACPI without a reset register. The owner confirmed reboot on the Dell. |
-| 2. Shutdown | **Done in QEMU.** `shutdown` powers off through ACPI S5. | The smoke test powers off q35 and i440fx from firmware ACPI mode and from legacy mode and checks the guest `SHUTDOWN` event. Host tests cover unsupported and malformed firmware data. The Dell returned to the shell with an AML error before power-off. |
+| 2. Shutdown | **Done in QEMU.** `shutdown` powers off through ACPI S5. | The smoke test powers off q35 and i440fx from firmware ACPI mode and from legacy mode and checks the guest `SHUTDOWN` event. Host tests cover unsupported and malformed firmware data, named and called operands, and four public Latitude 5420 and 5521 tables. On the Dell, b0022 returned to the shell with an AML error before power-off. b0023 fixes the reader and awaits a physical test. |
 | 3. Date and time | **Done in QEMU.** `date` reads the CMOS clock. | Host tests cover BCD and binary, 12-hour mode, leap days, the century window and invalid fields. QEMU reads a clock started before a leap-day midnight and compares its progress with `uptime`. The Dell displayed a timestamp. Its time zone remains unknown. |
 | 4. Heap | **Done in QEMU.** Notes grow to 1 MiB on the kernel heap. | Host tests cover alignment, exhaustion, reuse, in-place resizing, random operations and failed growth or saves that keep the text. QEMU saves, reopens and frees a 4,590-byte note, and the crash tests hit the heap guard and a failed allocation. The Dell passed guard checks and a 256-frame test. Large notes remain untested there. |
 | 5. Files and directories | **Done in QEMU.** `mkdir`, `cd` and `pwd`, and paths for `edit`, `ls`, `cat` and `rm`. | Host tests cover path parsing, name conflicts, removal rules, the entry and depth caps, a canceled edit and exhaustion that leaves the tree intact. QEMU edits a file by path from another directory, checks the refusals and the restart warning's file count, then removes everything. Basic editing, directory creation and removal worked on the Dell in a brief trial. |

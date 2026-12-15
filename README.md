@@ -8,6 +8,8 @@ Type `sky` to see the mountain observatory or `flight` to fly through the stars.
 The owner reported responsive typing, comfortable text, successful basic
 file edits and directory operations, and a working reboot. **Shutdown
 remains open.** RealOS reported an ACPI error and returned to the shell.
+`v0.1.6-b0023` fixes the firmware reader behind that error and waits
+for a physical test.
 See the [hardware record](docs/DESIGN.md#hardware-record) and the
 [next hardware check](docs/ROADMAP.md#pending-hardware-session).
 

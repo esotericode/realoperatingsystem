@@ -389,7 +389,11 @@ fn shutdown(
         c.text(Ink::Error, "Try shutdown without arguments.\n");
         return;
     }
-    let soft = match machine.as_ref().map_err(|&e| e).and_then(|p| p.soft_off) {
+    let soft = match machine
+        .as_ref()
+        .map_err(|&e| e.into())
+        .and_then(|p| p.soft_off)
+    {
         Ok(soft) => soft,
         Err(reason) => {
             c.styled(Ink::Error, format_args!("No ACPI power-off: {reason}.\n"));

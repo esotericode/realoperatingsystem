@@ -45,6 +45,31 @@ pub struct AcpiMode {
     pub disable: u8,
 }
 
+/// Why ACPI soft off is unavailable. A rejected AML term also gives its
+/// byte offset in the DSDT, to compare with a disassembly of the table.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Unavailable {
+    pub reason: &'static str,
+    pub dsdt_offset: Option<usize>,
+}
+impl From<&'static str> for Unavailable {
+    fn from(reason: &'static str) -> Self {
+        Self {
+            reason,
+            dsdt_offset: None,
+        }
+    }
+}
+impl core::fmt::Display for Unavailable {
+    fn fmt(&self, f: &mut core::fmt::Formatter) -> core::fmt::Result {
+        f.write_str(self.reason)?;
+        match self.dsdt_offset {
+            Some(offset) => write!(f, " at DSDT offset {offset:#x}"),
+            None => Ok(()),
+        }
+    }
+}
+
 /// ACPI soft off (S5) through the PM1 control registers. See ACPI 6.6
 /// section 4.8.3.2 for PM1 control and section 16.1.7 for the sequence.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -90,7 +115,7 @@ pub struct Platform {
     /// A missing or unusable register never fails discovery.
     pub reset: core::result::Result<ResetRegister, &'static str>,
     /// Likewise, unsupported power-off data never fails discovery.
-    pub soft_off: core::result::Result<SoftOff, &'static str>,
+    pub soft_off: core::result::Result<SoftOff, Unavailable>,
     pub clock: Clock,
     controllers: [IoApic; 8],
     used: usize,
@@ -177,6 +202,7 @@ fn io_block(fadt: &[u8], legacy: usize, extended: usize, len: u8) -> Result<Opti
 
 // Signature, length and checksum must all hold. The scan only sees the
 // definition block after the header.
+const DSDT_HEADER: usize = 36;
 fn definition_block<'a>(t: &'a impl Tables, fadt: &[u8]) -> Result<&'a [u8]> {
     let extended = fadt
         .get(140..148)
@@ -188,7 +214,7 @@ fn definition_block<'a>(t: &'a impl Tables, fadt: &[u8]) -> Result<&'a [u8]> {
         u64::from(le32(fadt, 40))
     };
     match table(t, address) {
-        Ok(dsdt) if &dsdt[..4] == b"DSDT" => Ok(&dsdt[36..]),
+        Ok(dsdt) if &dsdt[..4] == b"DSDT" => Ok(&dsdt[DSDT_HEADER..]),
         _ => Err("invalid DSDT"),
     }
 }
@@ -196,15 +222,15 @@ fn definition_block<'a>(t: &'a impl Tables, fadt: &[u8]) -> Result<&'a [u8]> {
 // Hardware-reduced platforms use SLEEP_CONTROL_REG instead, which is not
 // supported yet. PM1 control is 16 bits and the event block holds 16-bit
 // status and enable halves.
-fn soft_off(t: &impl Tables, fadt: &[u8]) -> Result<SoftOff> {
+fn soft_off(t: &impl Tables, fadt: &[u8]) -> core::result::Result<SoftOff, Unavailable> {
     if fadt.len() < 116 {
-        return Err("short FADT");
+        return Err("short FADT".into());
     }
     if le32(fadt, 112) & (1 << 20) != 0 {
-        return Err("hardware-reduced ACPI");
+        return Err("hardware-reduced ACPI".into());
     }
     if fadt[89] < 2 {
-        return Err("invalid PM1 control length");
+        return Err("invalid PM1 control length".into());
     }
     let (events, controls) = (fadt[88], fadt[89]);
     let control_a = io_block(fadt, 64, 172, controls)?.ok_or("no PM1a control block")?;
@@ -212,9 +238,13 @@ fn soft_off(t: &impl Tables, fadt: &[u8]) -> Result<SoftOff> {
     let status_a = io_block(fadt, 56, 148, events)?;
     let status_b = io_block(fadt, 60, 160, events)?;
     if (status_a.is_some() || status_b.is_some()) && (events < 4 || !events.is_multiple_of(2)) {
-        return Err("invalid PM1 event length");
+        return Err("invalid PM1 event length".into());
     }
-    let (type_a, type_b) = crate::aml::soft_off_types(definition_block(t, fadt)?)?;
+    let (type_a, type_b) =
+        crate::aml::soft_off_types(definition_block(t, fadt)?).map_err(|e| Unavailable {
+            reason: e.reason,
+            dsdt_offset: Some(DSDT_HEADER + e.offset),
+        })?;
     let mode = match (le32(fadt, 48), fadt[52]) {
         (0, _) | (_, 0) => None,
         (port, enable) => Some(AcpiMode {
@@ -241,7 +271,7 @@ fn soft_off(t: &impl Tables, fadt: &[u8]) -> Result<SoftOff> {
                 && start < other + u32::from(size)
                 && other < start + u32::from(len)
             {
-                return Err("overlapping ACPI power registers");
+                return Err("overlapping ACPI power registers".into());
             }
         }
     }
@@ -314,7 +344,7 @@ pub fn discover(t: &impl Tables, rsdp: u64) -> Result<Platform> {
     let mut madt = None;
     let mut i8042 = None;
     let mut reset = Err("FADT not present");
-    let mut power = Err("FADT not present");
+    let mut power = Err("FADT not present".into());
     let mut rtc = Clock::default();
     for entry in root[36..].chunks_exact(width) {
         let at = if xsdt {
@@ -723,7 +753,7 @@ mod tests {
         let check = |edit: fn(&mut [u8])| {
             let p = discover(&power_fixture(6, 244, &S5, edit), 1).unwrap();
             assert_eq!((p.timer.gsi, p.keyboard.gsi), (2, 5));
-            p.soft_off.unwrap_err()
+            p.soft_off.unwrap_err().reason
         };
         assert_eq!(check(|f| gas(f, 172, 1, 0xffff)), "invalid PM1 port");
         assert_eq!(check(|f| gas(f, 148, 1, 0xfffe)), "invalid PM1 port");
@@ -792,20 +822,23 @@ mod tests {
             (power_fixture(1, 100, &S5, |_| {}), "short FADT"),
         ] {
             let p = discover(&image, 1).unwrap();
-            assert_eq!(p.soft_off, Err(reason));
+            assert_eq!(p.soft_off.map_err(|e| e.reason), Err(reason));
             assert_eq!((p.timer.gsi, p.keyboard.gsi), (2, 5));
         }
         // A corrupted DSDT byte breaks its checksum.
         let mut d = power_fixture(1, 116, &S5, |_| {});
         d.0[840] ^= 1;
-        assert_eq!(discover(&d, 1).unwrap().soft_off, Err("invalid DSDT"));
+        assert_eq!(
+            discover(&d, 1).unwrap().soft_off,
+            Err(Unavailable::from("invalid DSDT"))
+        );
         // A directory without a FADT.
         let mut d = fixture(true);
         d.0[109..117].fill(0);
         seal(&mut d.0[65..117], 9);
         let p = discover(&d, 1).unwrap();
         assert_eq!(
-            (p.reset, p.soft_off.map(|_| ())),
+            (p.reset, p.soft_off.map(|_| ()).map_err(|e| e.reason)),
             (Err("FADT not present"), Err("FADT not present"))
         );
         assert_eq!(p.i8042, None);

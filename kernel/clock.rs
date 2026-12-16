@@ -32,7 +32,7 @@ static LATEST: Monotonic = Monotonic::new();
 
 /// Bracket calibration I/O with serializing instructions. CPUID works
 /// without assuming firmware made LFENCE dispatch serializing on AMD.
-/// Only calibration and the clock agreement check pay for them.
+/// Only calibration and processor checks pay for them.
 pub fn tsc() -> u64 {
     let cycles: u64;
     // SAFETY: TSC checked at entry. Preserve LLVM's reserved RBX and
@@ -47,7 +47,20 @@ pub fn tsc() -> u64 {
             out("rax") _, out("rcx") _, out("rdx") _,
         );
     }
+    #[cfg(feature = "fault-tests")]
+    let cycles = skew(cycles);
     cycles
+}
+
+// In a disposable one-shot timer guest, put one CPU far ahead without
+// writing any CPU register. Apply the same offset to both read paths.
+#[cfg(feature = "fault-tests")]
+fn skew(raw: u64) -> u64 {
+    if crate::cpus::number() == 2 && crate::boot::option("clock-skew") {
+        raw.wrapping_add(1 << 36)
+    } else {
+        raw
+    }
 }
 
 /// Capture the epoch once on the boot CPU after the TSC check. No time
@@ -73,6 +86,8 @@ fn read() -> Option<Instant> {
     // SAFETY: a rate is only published after the TSC check. The atomic
     // maximum rejects stale observations. No device I/O is timed here.
     let raw = unsafe { core::arch::x86_64::_rdtsc() };
+    #[cfg(feature = "fault-tests")]
+    let raw = skew(raw);
     Some(LATEST.observe(counter.instant(raw)))
 }
 

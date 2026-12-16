@@ -512,7 +512,10 @@ impl Memory {
         c.text(Ink::Heading, "Kernel memory protections\n");
         let _ = writeln!(c, "Page tables    {} frames    CR3 {cr3:#x}", root.pages());
         let _ = writeln!(c, "Text           Read + execute    No writable alias");
-        let _ = writeln!(c, "Constants      Read only         CPU tables read only");
+        let _ = writeln!(
+            c,
+            "Constants      Read only         IDT and boot CPU GDT/TSS read only"
+        );
         let _ = writeln!(c, "Data           Read + write      No execution\n");
         for stack in descriptors::stacks() {
             let _ = writeln!(

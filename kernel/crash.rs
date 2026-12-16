@@ -14,7 +14,6 @@ use core::{
     arch::asm,
     fmt::{self, Write},
     panic::PanicInfo,
-    time::Duration,
 };
 use realos::stop::Stop;
 
@@ -22,7 +21,9 @@ const RED: u32 = 0xff897c;
 static STOP: Stop = Stop::new();
 // Linux waits up to a second for other CPUs to acknowledge its stop
 // request (native_stop_other_cpus, arch/x86/kernel/smp.c in v6.18).
-const STOP_WAIT: Duration = Duration::from_secs(1);
+// Before calibration, use 2^30 raw counts (about a third of a second
+// at 3 GHz). A frozen counter also ends the wait after 65,536 polls.
+const EARLY_STOP_COUNTS: u64 = 1 << 30;
 
 /// Called with interrupts masked on the failing CPU's entry stack, before
 /// the reporter stack is used. Exactly one CPU gets true.
@@ -124,19 +125,25 @@ impl Report {
         let me = cpus::this();
         let others = || cpus::all().iter().filter(move |c| !core::ptr::eq(**c, me));
         let running = others().filter(|c| c.stop.online()).count();
-        let limit = crate::clock::uptime().map(|t| t + STOP_WAIT);
-        // Other CPUs are released before calibration. Until then, bound
-        // the wait in raw TSC counts: 2^30 last about a third of a second
-        // at 3 GHz and a second at 1 GHz. The wait only starts once a CPU
-        // is running, so after the processor check found a TSC.
+        // Use only this CPU's elapsed counts. A reporter with a slower
+        // clock must never wait for the system-wide maximum to catch up.
+        let limit = crate::clock::rate().map_or(EARLY_STOP_COUNTS, |rate| rate.hz());
         let mut start = None;
-        let waiting = || match limit {
-            Some(limit) => crate::clock::uptime().is_some_and(|t| t < limit),
-            None => {
-                // SAFETY: as above, a TSC exists by now.
-                let now = unsafe { core::arch::x86_64::_rdtsc() };
-                now.wrapping_sub(*start.get_or_insert(now)) < 1 << 30
+        let mut last = 0;
+        let mut stalled = 0u16;
+        let waiting = || {
+            // SAFETY: only called if another CPU joined, after TSC discovery.
+            let now = unsafe { core::arch::x86_64::_rdtsc() };
+            if now == last {
+                if stalled == u16::MAX {
+                    return false;
+                }
+                stalled += 1;
+            } else {
+                last = now;
+                stalled = 0;
             }
+            now.wrapping_sub(*start.get_or_insert(now)) < limit
         };
         let missing = STOP.stop_others(
             others(),
@@ -429,6 +436,8 @@ pub fn test_early_panic() {
 #[cfg(feature = "fault-tests")]
 pub fn exercise() {
     match boot::arguments().as_bytes() {
+        // Return to the shell so the sharing test can exercise failures.
+        b"heap-check" | b"clock-check" | b"clock-skew" | b"cpu-failures" => (),
         b"panic" | b"deaf" => panic!("Diagnostic test panic"),
         // Another CPU fails while this one waits for a key.
         b"cpu-panic" => crate::cpus::fail_elsewhere(),

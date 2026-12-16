@@ -105,7 +105,54 @@ def check_report(case, image, elf, machine, stage, expected, qemu_args=(), cpus=
         vm.close()
 
 
+def sharing_faults():
+    """One fault class per run so each must change the final verdict."""
+    for case in ("heap-check", "clock-check", "clock-skew", "cpu-failures"):
+        image = ROOT / f"{case}.img"
+        with_cmdline(TARGET / "realos.img", image, case, ELF)
+        args = ("-cpu", "max,-x2apic") if case == "cpu-failures" else ()
+        vm = Machine(image, ROOT / f"{case}.log", REALOS_CPUS="4", qemu_args=args)
+        try:
+            vm.until("ready\n", timeout=45)
+            boot = vm.log()
+            offset = len(boot)
+            if case == "cpu-failures":
+                # One unavailable ICR, then one CPU with a masked timer.
+                # The boot CPU must still take interrupts and start CPU 3.
+                assert "CPU 1 failed: xAPIC command still pending" in boot, boot
+                assert "CPU 2 failed: no local timer interrupt" in boot, boot
+                assert "2 of 4 started CPUs online, 1 idle" in boot, boot
+                vm.command("cpus test", "Sharing checks passed.", timeout=45)
+                assert "Testing 2 online CPUs. 2 offline." in vm.log()[offset:], vm.log()
+                assert "100 of 100 jobs answered" in vm.log()[offset:], vm.log()
+            else:
+                assert "4 of 4 started CPUs online" in boot, boot
+                vm.command("cpus test", "Sharing checks failed.", timeout=45)
+                report = vm.log()[offset:]
+                assert "Sharing checks passed." not in report, report
+                if case == "heap-check":
+                    # CPU 0 and CPU 2 each changed one byte in one block.
+                    assert "2 overwritten blocks" in report, report
+                    assert "no block overwritten" not in report, report
+                    assert "TSC agrees across 4 CPUs" in report, report
+                elif case == "clock-skew":
+                    for log in (boot, report):
+                        assert "TSC behind by up to" in log and "TSC agrees" not in log, log
+                    assert "300 of 300 jobs answered" in report, report
+                else:
+                    # CPU 3 returned a ticket without taking any readings.
+                    for log in (boot, report):
+                        assert "clock check incomplete: missing cross-CPU samples" in log, log
+                        assert "TSC agrees" not in log, log
+                    assert "no block overwritten, all freed" in report, report
+            print(f"{case} regression passed", flush=True)
+        finally:
+            vm.close()
+            image.unlink(missing_ok=True)
+
+
 if __name__ == "__main__":
+    sharing_faults()
     for name, checks in CASES.items():
         test(name, checks)
 

@@ -12,9 +12,10 @@ supplies elapsed time for `uptime`, animation and driver deadlines. `cpu`
 explains the selected rate. The local APIC timer [wakes the CPU](DESIGN.md#waiting)
 only for a deadline, so an idle prompt arms no timer. `acpi` names the
 timer and counts its interrupts. Shared kernel state has an [owner or a
-lock](DESIGN.md#sharing). Every CPU Limine starts [comes online](DESIGN.md#processors),
-halts until another CPU sends it work and stops by NMI when one reports
-a crash. `cpus` shows each CPU's state.
+lock](DESIGN.md#sharing). The boot CPU [checks each processor](DESIGN.md#processors)
+before admitting it to work. Idle CPUs halt and wake on demand. A
+crash reporter sends NMIs to stop the others. `cpus` shows each CPU's
+state.
 
 RealOS boots through UEFI and Limine. The shell,
 editor and drivers run on the boot CPU in the kernel. QEMU can save a
@@ -267,8 +268,8 @@ The following approach is provisional.
 
 ## Pending hardware session
 
-Use `v0.2.1-b0048`, displayed kernel ID `2a7f9d1034a18f9d`. It includes
-b0040's clock and wake timer and adds processor startup. The latest
+Use `v0.2.1-b0051`, displayed kernel ID `7f22720f49f6b51f`. It includes
+the [processor review](#processors) fixes. The latest
 confirmed Dell test remains b0023. Physical NVMe access remains deferred.
 Files on the Dell still last for one boot.
 
@@ -279,7 +280,8 @@ Files on the Dell still last for one boot.
    TSC rate, sampling and fallback lines. Run `uptime` twice several
    seconds apart.
 3. Run `cpus` and photograph it. Every core should be online and all
-   but CPU 0 idle. Run `cpus test` and photograph its four lines.
+   but CPU 0 idle. Run `cpus test` and photograph its results. Include
+   any offline warning, clock disagreement or incomplete check.
 4. Run `acpi` and capture the `Active IRQs`, `Wake timer` and
    `Timer IRQs` lines. The Dell's processor should offer the TSC
    deadline. Wait about ten seconds without typing and run `acpi` again.
@@ -355,6 +357,22 @@ xAPIC CPUs online under TCG and eight under KVM. Each did tagged work
 after an IPI woke it, and `cpus test` passed. The crash cases stopped
 three CPUs after a panic on the boot CPU, on another CPU, after a real
 NMI and before calibration. They reported a CPU that ignored its NMI.
+
+The b0051 review found two false passes in the b0048 sharing checks.
+A diagnostic guest with an overwritten heap block and a CPU that skipped
+clock sampling still reported success. The [revised checks](DESIGN.md#clock-agreement)
+require every online CPU's results. Startup uses local elapsed time
+and admits a CPU only after timer and tagged wakeup checks succeed.
+An unavailable interrupt command register leaves its target offline.
+
+Build b0051 passed 154 regular host tests, formatting, Clippy, smoke,
+21 crash cases, four [multicore fault cases](DESIGN.md#evidence-3) and
+all USB entries in QEMU. An additional 14-CPU KVM guest ran `cpus test`
+three times in one boot. It completed all 3,900 wakeups and reported
+7 KiB of live heap before and after each run. The Dell test is pending.
+
+Step 5 still starts with one CPU. Decide how to handle incomplete clock
+checks as well as clock skew before moving threads between CPUs.
 
 ### Safe sharing
 

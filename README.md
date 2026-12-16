@@ -5,8 +5,8 @@ Rust for modern x86-64 PCs. We're building it for fun and aiming to use
 it for everyday work. We want a responsive desktop where applications
 run side by side and a crash in one leaves the others running.
 
-**Today** RealOS boots through UEFI to a text console and brings every
-CPU core online.
+**Today** RealOS boots through UEFI to a text console. The shell can
+send work to each processor that passes its startup checks.
 Write a note, type `sky` to see the mountain observatory or try `flight`
 to fly through the stars. The shell and editor still run inside the kernel.
 
@@ -15,15 +15,18 @@ and the owner reported that `shutdown` powered it off. The earlier b0022
 test confirmed responsive typing, comfortable text, file edits, directories
 and `reboot`. See the [hardware record](docs/DESIGN.md#hardware-record).
 
-**New in `v0.2.1-b0048`.** Every processor core now runs RealOS. Each
-sleeps until another sends it work, and a crash on any core stops the
-rest. `cpus` shows what each core is doing and `cpus test` makes them
-share a lock, the heap and the clock. Since b0040 the CPU sleeps until a
-key or the next deadline instead of waking 100 times a second, and
-`acpi` counts the timer's interrupts. Since b0034, `cpu` shows how the
-kernel determined the time stamp counter rate. These run in QEMU. The
-[next Dell test](docs/ROADMAP.md#pending-hardware-session) will show the
-laptop's clock source, wake timer and cores.
+**New in `v0.2.1-b0051`.** The boot CPU checks each core's timer and
+wakeup interrupt before bringing it online. Run `cpus` to see the
+result for each core. Run `cpus test` to check the shared lock, heap,
+clocks and wakeups. It now counts damaged blocks on every online CPU
+and flags incomplete clock comparisons. If any CPUs stayed offline,
+the test tells you how many.
+
+On the normal shell path, idle CPUs sleep until they have work. The
+boot CPU also wakes for keys and deadlines. `acpi` reports the timer
+and interrupt counts, and `cpu` explains how the kernel measured time.
+The [next Dell test](docs/ROADMAP.md#pending-hardware-session) will
+check the laptop's clock, timer and cores.
 
 On the Dell, the shell, editor and files run entirely in RAM. **Files last
 for one boot.** In QEMU, `make disk-run` adds a virtual NVMe data disk, and
@@ -88,7 +91,7 @@ type `format` and press Y to prepare the empty disk. See
 | `cpu` | Compare supported and enabled features. See the time source, rate and calibration details. |
 | `acpi` | See the CPU count, interrupt controllers, firmware routes and active controller. `Wake timer` names what wakes the CPU, and `Timer IRQs` counts its interrupts. |
 | `cpus` | Count the CPUs ACPI enables, Limine started and RealOS runs, then see each CPU's timer interrupts, wakeups, jobs and state. |
-| `cpus test` | Make every CPU contend for a lock, share the heap, compare clocks and wake from idle. |
+| `cpus test` | Check the lock, heap and clocks on all online CPUs and wake each idle CPU 100 times. |
 | `protect` | Check active kernel page permissions and the guards around every CPU's stacks and the heap. |
 | `memory` | Compare boot-time ranges, free 4 KiB frames, allocator overhead and kernel heap use. |
 | `stress 256` | Write and check two patterns across 1 MiB of scratch RAM, then release it. Use 1–256 pages or omit the count for 64. |
@@ -275,7 +278,7 @@ make -j1 check smoke crash-test usb-test
 | `make test` | Run processor, clock, wake timer, wait, lock, crash election, job mailbox, ACPI, frame allocator, heap, paging, keyboard, path, file, editor, PCI, NVMe, partition table and disk format tests on the host. |
 | `make check` | Run those tests, Rust formatting checks and Clippy on host and kernel code. |
 | `make smoke` | Exercise the shell, hardware probes, files and directories, including a note larger than 4 KiB, through QEMU keyboard events, screen captures and the serial log. Compare elapsed time to the host on HPET and PIT boots. Check that an idle prompt arms no timer, boot without a PIT and try the TSC deadline under KVM when `/dev/kvm` is available. Bring two, four and eight CPUs online, one guest in xAPIC mode and eight CPUs under KVM when available, and run `cpus test` on each. Test the calendar clock around leap-day midnight. Restart the guest four times in two machines and check each fresh session. Power off q35 and i440fx guests from firmware ACPI mode and from legacy mode. Then run the cold-boot test on a disposable NVMe disk in separate QEMU processes. It covers failed writes, damaged saves and disks RealOS must leave alone. Finally, list the partitions of four read-only drives beside a data disk and check that none changed. |
-| `make crash-test` | Check 21 failure cases in disposable VMs, including a missing TSC, unavailable calibration, a silent local timer, a PIC shell without a PIT, stack overflow, a double fault and a second failure after a report. Four-CPU cases fail on the boot CPU and on another CPU, stop the others by NMI and report a CPU that ignores it. Requires GNU addr2line, nm and readelf. |
+| `make crash-test` | Check 21 failure cases in disposable VMs, including a missing TSC, unavailable calibration, a silent local timer, a PIC shell without a PIT, stack overflow, a double fault and a second failure after a report. Four-CPU cases fail on the boot CPU and on another CPU, stop the others by NMI and report a CPU that ignores it. Four more guests check damaged blocks, missing clock samples, skewed clocks and partial CPU startup. Requires GNU addr2line, nm and readelf. |
 
 The ordinary image requests 1280×720. `RESOLUTION` changes this request
 only for the ordinary image. [scripts/qemu](scripts/qemu) accepts `ACCEL`,
@@ -297,7 +300,7 @@ in this example. [Build identification](docs/REFERENCES.md#identify-a-build)
 explains how to check the exact kernel and match a fault report.
 
 ```sh
-REALOS_USB=1 REALOS_IMAGE=target/RealOS-v0.2.1-b0048.raw scripts/qemu -serial stdio
+REALOS_USB=1 REALOS_IMAGE=target/RealOS-v0.2.1-b0051.raw scripts/qemu -serial stdio
 ```
 
 ## How it works

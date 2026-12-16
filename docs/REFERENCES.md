@@ -117,7 +117,14 @@ These references cover the [boot clock](DESIGN.md#clock) and [processor startup]
 - Intel SDM volume 3 covers the MP initialization protocol, the interrupt
   command register in xAPIC and x2APIC modes and the delivery status bit.
   It also notes that a software-disabled local APIC can still send IPIs.
-  RealOS never uses the destination shorthands.
+  RealOS rejects broadcast addresses and avoids destination shorthands.
+  See [volume 3A, section 12.6.1](https://cdrdv2-public.intel.com/835754/253668-sdm-vol-3a.pdf#page=411)
+  for pending commands, [12.12.3](https://cdrdv2-public.intel.com/835754/253668-sdm-vol-3a.pdf#page=432)
+  for store ordering before an x2APIC WRMSR and [12.12.9](https://cdrdv2-public.intel.com/835754/253668-sdm-vol-3a.pdf#page=436)
+  for broadcast. Compare [Linux v6.18's physical IPI path](https://github.com/torvalds/linux/blob/v6.18/arch/x86/kernel/apic/x2apic_phys.c#L40-L47).
+- RealOS requests Limine base revision 4. The [x86-64 entry state](https://github.com/limine-bootloader/limine-protocol/blob/877c2d4c50e170575f8b8e7fbf7b8fa89b1dc157/PROTOCOL.md#L461-L470)
+  only guarantees that the remaining CR4 bits are clear from revision 5.
+  Every CPU flushes global translations when it switches page tables.
 - Linux v6.18 `check_tsc_warp` in
   [tsc_sync.c](https://github.com/torvalds/linux/blob/v6.18/arch/x86/kernel/tsc_sync.c)
   has CPUs take turns under a lock comparing serialized TSC readings for

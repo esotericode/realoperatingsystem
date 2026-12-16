@@ -183,10 +183,11 @@ permission bits, large-page boundaries, invalid ranges and reuse.
 RealOS starts on a linked 512 KiB stack, loads its own GDT, TSS and IDT,
 then reads firmware tables while Limine still maps them. Only the decoded
 platform data is used after switching roots. Build a fresh four-level
-tree with supervisor pages. Code is read/execute, writable memory is
-non-executable, and constants, boot requests, CPU descriptors and loader
-memory become read-only. Leave the low half empty. Omit the entire kernel
-image from the physical direct map to avoid aliasing code and stack guards.
+tree with supervisor pages. Code is read/execute and writable memory is
+non-executable. Constants, boot requests, the IDT, the boot CPU's GDT
+and TSS, and loader memory become read-only. Leave the low half empty.
+Omit the entire kernel image from the physical direct map to avoid
+aliasing code and stack guards.
 Use 2 MiB leaves for aligned RAM runs and 4 KiB pages for edges and devices.
 Keep framebuffer caching consistent with the handoff. Map the controller
 window uncached only for APIC setup.
@@ -488,10 +489,12 @@ Once threads are preemptible in v0.4, holding any lock will also disable
 preemption, so a holder cannot be switched out while others spin.
 
 Each lock records its holder's CPU number in one atomic word, which is
-also the lock itself. A CPU that finds its own number there was
-interrupted while holding the lock or is taking it again. Spinning would
-never end, so the lock panics at the caller with the lock's name. A lock
-held by another CPU is waited for. The kernel reads its CPU number from
+also the lock itself. It rejects the reserved free value before acquiring,
+so even a faulty CPU number provider cannot hand out two guards. A CPU
+that finds its own number there was interrupted while holding the lock
+or is taking it again. Spinning would never end, so the lock panics at
+the caller with the lock's name. A lock held by another CPU is waited
+for. The kernel reads its CPU number from
 the [per-CPU block](#stacks-and-descriptors) through GS.
 
 Holders never wait for input or sleep. The keyboard wait asserts that
@@ -530,9 +533,12 @@ back to NMIs after a stop interrupt. RealOS has no other use for NMIs,
 so it starts with them. The CPU's NMI handler loses the election and
 stops. Other CPUs are released before the clock is calibrated. Until
 then the wait is bounded by 2^30 TSC counts, about a third of a second
-at 3 GHz and a second at 1 GHz. The report names this CPU and says how
-many others stopped, or in gold how many did not. A reporter that fails
-again stops its own CPU, and its report stays incomplete.
+at 3 GHz and a second at 1 GHz. Both waits measure elapsed counts on the
+reporting CPU. An offset between CPUs cannot extend the wait, and 65,536
+identical counter readings end it even if the counter stops. The report
+names the CPU and says how many others stopped, or in gold how many did
+not. A reporter that fails again stops its own CPU, and its report stays
+incomplete.
 
 A CPU joins before it runs code a reporter may need to stop. Joining and
 the election form a pair of sequentially consistent stores and loads, as
@@ -575,7 +581,7 @@ In QEMU, `make crash-test` faults after a completed report. That CPU
 stops without a second report and the screen stays unchanged. If every
 failure won the election, the fault would draw its own report and the
 case would fail. [Processor evidence](#evidence-3) repeats the lock and
-heap tests on real CPUs and stops them with NMIs.
+heap tests on guest CPUs and stops them with NMIs.
 
 ## Processors
 
@@ -593,7 +599,11 @@ CPU  APIC  Timer IRQs  Wakeups  Jobs  State
 
 `cpus test` repeats the [host sharing tests](#evidence-2) on every
 online CPU. They contend for a lock, allocate and check heap blocks,
-compare clocks and wake each idle CPU 100 times.
+compare clocks and wake each idle CPU 100 times. The heap check adds
+the number of damaged blocks returned by the boot CPU and each worker.
+It requires zero errors and the same number of live bytes before and
+after. A missing result fails the check. If startup left CPUs offline,
+the command names how many it could test.
 
 The hardware report, the keyboard check and the PIC shell leave the other
 CPUs parked by Limine. They run on one CPU as before. On the PIC path the
@@ -645,7 +655,9 @@ the report's calibration there.
 3. It publishes the kernel's page tables. A released CPU first sets its
    GS base to its block, then waits on Limine's page tables until it sees
    the kernel's. It uses no stack until it switches, because the kernel
-   maps Limine's stacks read-only.
+   maps Limine's stacks read-only. As on the boot CPU, the switch
+   clears CR4.PGE while replacing CR3 to discard global translations
+   the loader might have left behind.
 4. The CPU loads its own descriptors and joins the [stop
    protocol](#crash-reports). It enables its local APIC with the timer
    masked and checks that its APIC ID matches Limine's. It then halts in
@@ -656,18 +668,19 @@ stacks stays reserved. A CPU Limine never released still uses it.
 
 Once the boot CPU's own timer works, it sends each CPU a first job.
 That job starts the CPU's timer in the boot CPU's mode and requires two
-interrupts within a second each, as the boot CPU's check does. A second
-job, tagged with the CPU's number and APIC ID, checks that a halted CPU
-wakes on an IPI. Then the CPUs [check their clocks](#clock-agreement).
-A serial line records each step.
+interrupts within a second each. Both the timer deadline and its timeout
+use the local counter with the calibrated rate. Feeding an unchecked
+CPU's TSC into the shared clock could move time forward for everyone.
+A second job checks the CPU number, APIC ID and wakeup interrupt. Only
+the boot CPU can mark a CPU online, after both jobs pass. A timed-out
+job finishing late cannot change the online set. The online CPUs then
+[check their clocks](#clock-agreement).
 
-A CPU moves from released to starting when it arrives, to ready when it
-takes jobs, then to online once its timer works. It can also fail with a
-reason, which `cpus` shows. The boot CPU waits two seconds for each to
-arrive. Limine has already seen each CPU respond, so a healthy CPU
-arrives within microseconds. The bound only ends a wait for a broken one,
-which becomes abandoned. If it arrives later it finds that state and
-halts.
+The boot CPU gives all released CPUs one two-second window to arrive.
+It abandons a CPU that never entered the kernel, and that CPU halts
+if it arrives later. A CPU that entered the kernel and reached its idle
+loop is ready for the startup jobs. A failed CPU stays out of ordinary
+work. The `cpus` command shows the reason.
 
 ### Stacks and descriptors
 
@@ -678,6 +691,11 @@ CPU's first instruction in RealOS. The boot CPU's block is static, and
 loading the selector clears the base. There is no `swapgs`, since no
 code runs in user mode yet. Protected programs in v0.5 need it at every
 entry from user mode.
+
+The shared IDT and boot CPU's GDT and TSS are mapped read-only.
+Other CPUs' GDTs and TSSs live in their writable heap blocks. The CPU
+sets its TSS descriptor's busy bit when it loads the task register.
+`protect` distinguishes the read-only tables from these per-CPU blocks.
 
 The other CPUs' stacks live in their own window. Each CPU has a 256 KiB
 slot by number. The slot holds a 64 KiB kernel stack and four 32 KiB
@@ -702,13 +720,19 @@ sender posts a job, takes a ticket, rings and sends a fixed IPI on vector
 0xF1 if the CPU may be halted. The handler counts and acknowledges. Jobs
 run with interrupts enabled and return one word, which the sender
 collects with its ticket. A sender waits for an answer for a bounded
-time. Senders take turns with a lock, and the mailbox holds one job.
+time. The boot CPU is the only sender. The mailbox lock covers posting
+a job. A new post after completion can replace an uncollected result,
+so a second sender would need ownership through collection.
 
 IPIs always name one CPU. Broadcast shorthands are never used, because a
 CPU still parked by Limine has no RealOS interrupt table. In xAPIC mode
 the sender masks interrupts while it writes the two command registers
-and waits a bounded time for the previous IPI to be accepted. x2APIC
-writes one register.
+and waits a bounded time for the previous IPI to be accepted. If the
+register stays busy, the sender restores interrupts and fails before
+publishing a ticket. That avoids stranding work or retracting a job a
+receiver already saw. x2APIC sends with a single register write after
+an MFENCE and LFENCE order the preceding stores. Both paths reject
+broadcast destinations.
 
 The mailbox is a stand-in for scheduling. Threads in v0.4 replace jobs
 with run queues, and the same doorbell rule wakes an idle CPU when its
@@ -716,20 +740,24 @@ queue changes.
 
 ### Clock agreement
 
-Every CPU reads one calibrated TSC rate, so CPUs must agree on the TSC
-itself. The check follows Linux's `check_tsc_warp`. For 20 ms all online
-CPUs take turns under one lock. Each reads a serialized TSC and compares
-it with the last reading any CPU took. A smaller reading means its TSC is
-behind another CPU's. The kernel's spinlock is not fair, and under KVM
-one CPU kept retaking it. A CPU that has just read now lets another go
-first, for up to 1,000 pause instructions, so the readings alternate.
+Each online CPU spends 20 ms of its own elapsed time sampling its TSC
+under a shared lock, following Linux's `check_tsc_warp`. Using a single
+absolute deadline from the boot CPU would let a CPU whose clock is
+ahead skip the entire check. Each serialized sample is compared with
+the preceding sample. The largest backwards step is recorded in counts.
+To give other CPUs a turn, the last reader waits up to 1,000 pause
+instructions before trying the lock again.
 
-The boot log and `cpus test` give the largest step backwards in counts,
-or report agreement. The monotonic clock also keeps an atomic maximum
-across all CPUs, so no reading precedes one another CPU already returned.
-A disagreement is reported but changes nothing yet. Before v0.4 moves
-threads between CPUs, it must lead to a decision: offset the TSC or keep
-threads on their CPU.
+Every CPU must read on both sides of a reading by another CPU. A missing
+participant, stalled clock or failed job makes the result incomplete.
+The boot log and `cpus test` report agreement only when coverage is
+complete and no backwards step was observed. This is a sample of clock
+ordering. It cannot bound all future drift or prove exact synchrony.
+
+The monotonic clock keeps an atomic maximum to clamp stale readings.
+It cannot correct skew. A disagreement or incomplete check is diagnostic
+while only the boot CPU schedules deadlines. Before migrating threads
+in v0.4, choose how to correct offsets or keep threads on their CPU.
 
 ### Evidence
 
@@ -752,6 +780,14 @@ CPUs. Each time the other three stop. A CPU that ignores its NMI is
 reported in gold. A real NMI reaches all four, one reports and the rest
 stop. Without a clock, the boot CPU stops three halted CPUs before
 calibration.
+
+Four diagnostic guests check the failure paths. One changes one byte in
+each of two owned heap blocks, on CPU 0 and CPU 2. Another has CPU 3
+finish without sampling its clock. A third advances CPU 2's simulated
+TSC by 2^36 counts. Each must cause `cpus test` to fail for the correct
+reason. The fourth simulates a busy xAPIC command register for CPU 1 and
+masks CPU 2's timer. Both stay offline and CPUs 0 and 3 still pass the
+sharing checks. Fault injection is compiled out of the regular image.
 
 Untested: firmware that locks x2APIC, a CPU that never arrives, a CPU
 whose timer fails and the Dell's processors.

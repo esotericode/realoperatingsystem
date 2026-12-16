@@ -172,44 +172,79 @@ const ASSERT: u32 = 1 << 14;
 /// Send `low` to the CPU whose local APIC ID is `apic`, physical
 /// destination and no shorthand. Never broadcast: a CPU still parked by
 /// Limine has no RealOS IDT, and an interrupt there would reset it.
-/// Returns false without a local APIC. A software-disabled local APIC
-/// can still send IPIs (SDM vol. 3, "Local APIC State After It Has Been
-/// Software Disabled"), so the PIC path can still stop other CPUs.
-fn send(apic: u32, low: u32) -> bool {
-    let Some(local) = Local::access() else {
-        return false;
-    };
+///
+/// Check availability *before* publishing work. Once the receiver sees a
+/// ticket it may start the job, so a failed send cannot retract it safely.
+/// The callback uses only atomics and returns whether a wakeup is needed.
+fn send<T>(
+    apic: u32,
+    low: u32,
+    publish: impl FnOnce() -> Result<(T, bool), &'static str>,
+) -> Result<T, &'static str> {
+    use realos::lock::Cpu;
+    let local = Local::access().ok_or("no local APIC")?;
     if local.0 == X2 {
-        // One write with the 32-bit destination. x2APIC has no delivery
-        // status to wait for.
-        // SAFETY: the ICR MSR exists in x2APIC mode.
-        unsafe { wrmsr(0x830, (u64::from(apic) << 32) | u64::from(low)) };
-        return true;
+        if apic == u32::MAX {
+            return Err("broadcast x2APIC ID");
+        }
+        let (result, ring) = publish()?;
+        if ring {
+            // SDM vol. 3, x2APIC register access ordering: make the job
+            // or stop request visible before the non-serializing WRMSR.
+            // SAFETY: the ICR MSR exists in x2APIC mode.
+            unsafe {
+                asm!("mfence", "lfence", options(nostack, preserves_flags));
+                wrmsr(0x830, (u64::from(apic) << 32) | u64::from(low));
+            }
+        }
+        return Ok(result);
     }
-    // xAPIC sends with two writes, high then low, so keep this CPU's
-    // handlers out of the pair. Like Linux, wait a bounded time for an
-    // earlier IPI to leave first.
-    let enabled = <crate::sync::Local as realos::lock::Cpu>::mask();
+    if apic >= 0xff {
+        return Err("invalid xAPIC destination");
+    }
+    // Keep handlers out of the check and the two writes, high then low.
+    // Never replace a command that the APIC still owns.
+    let enabled = crate::sync::Local::mask();
+    let ready = command_ready(local);
+    #[cfg(feature = "fault-tests")]
+    let ready = ready && !(apic == 1 && crate::boot::option("cpu-failures"));
+    let result = if ready {
+        publish().map(|(result, ring)| {
+            if ring {
+                local.write(ICR_HIGH, apic << 24);
+                local.write(ICR_LOW, low);
+            }
+            result
+        })
+    } else {
+        Err("xAPIC command still pending")
+    };
+    crate::sync::Local::restore(enabled);
+    result
+}
+
+fn command_ready(local: Local) -> bool {
     for _ in 0..100_000 {
         if local.read(ICR_LOW) & PENDING == 0 {
-            break;
+            return true;
         }
         core::hint::spin_loop();
     }
-    local.write(ICR_HIGH, apic << 24);
-    local.write(ICR_LOW, low);
-    <crate::sync::Local as realos::lock::Cpu>::restore(enabled);
-    true
+    false
 }
 
-/// Interrupt another CPU at WAKE_VECTOR, which only wakes it.
-pub fn wake_cpu(apic: u32) -> bool {
-    send(apic, FIXED | ASSERT | u32::from(WAKE_VECTOR))
+/// Publish work and wake the CPU at WAKE_VECTOR if it may be asleep.
+pub fn wake_cpu(
+    apic: u32,
+    publish: impl FnOnce() -> Result<(u64, bool), &'static str>,
+) -> Result<u64, &'static str> {
+    send(apic, FIXED | ASSERT | u32::from(WAKE_VECTOR), publish)
 }
 
-/// Deliver an NMI to another CPU. The crash reporter's stop request.
-pub fn nmi(apic: u32) -> bool {
-    send(apic, NMI | ASSERT)
+/// A software-disabled local APIC can still send IPIs on the PIC path.
+/// The reporter counts missing acknowledgments even when a send fails.
+pub fn nmi(apic: u32) {
+    let _ = send(apic, NMI | ASSERT, || Ok(((), true)));
 }
 
 pub fn acknowledge() -> bool {
@@ -296,6 +331,14 @@ pub fn wake() -> Option<Wake> {
 /// Request a local timer interrupt at `deadline` or later, given `now`
 /// read just before. Does nothing on the PIC path, where the PIT ticks.
 pub fn arm(deadline: Instant, now: Instant) {
+    arm_after(deadline.saturating_since(now), || {
+        clock::reading_at(deadline)
+    });
+}
+
+/// Arm from a relative interval and its corresponding absolute TSC
+/// reading. During CPU startup, both are relative to that CPU's own TSC.
+pub fn arm_after(wait: Duration, reading: impl FnOnce() -> u64) {
     let Some(local) = Local::current() else {
         return;
     };
@@ -304,13 +347,9 @@ pub fn arm(deadline: Instant, now: Instant) {
         // once. Linux fences this write because it computes the deadline
         // from a fresh RDTSC. This one depends only on its inputs.
         // SAFETY: TSC-deadline support was checked before publishing.
-        Some(Wake::Deadline) => unsafe {
-            wrmsr(IA32_TSC_DEADLINE, clock::reading_at(deadline).max(1))
-        },
+        Some(Wake::Deadline) => unsafe { wrmsr(IA32_TSC_DEADLINE, reading().max(1)) },
         // Loading the initial count starts the countdown.
-        Some(Wake::OneShot(c)) => {
-            local.write(INITIAL_COUNT, c.counts(deadline.saturating_since(now)))
-        }
+        Some(Wake::OneShot(c)) => local.write(INITIAL_COUNT, c.counts(wait)),
         None => {}
     }
 }

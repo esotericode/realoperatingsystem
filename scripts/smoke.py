@@ -326,6 +326,7 @@ def protections(vm):
     vm.command("protect", "Kernel protection checks passed.")
     report = vm.log()[offset:]
     assert report.count("Both guards unmapped") == 7, report
+    assert "IDT and boot CPU GDT/TSS read only" in report, report
     new = re.search(r"Page tables +(\d+) frames +CR3 (0x[0-9a-f]+)", report)
     switch = re.search(r"replacing (0x[0-9a-f]+) with (0x[0-9a-f]+)", vm.log())
     assert switch[1] != switch[2] == new[2], (switch, new)
@@ -450,7 +451,7 @@ def processors(cpus, label, accel="tcg", qemu_args=()):
         assert f"[smp] released {cpus - 1} CPUs" in log, log
         for n in range(1, cpus):
             assert f"[smp] CPU {n} APIC {n}: tagged work done after an IPI woke it" in log, log
-        assert re.search(rf"\[smp\] TSC agrees across {cpus} CPUs, \d+ readings", log), log
+        assert re.search(rf"\[smp\] TSC agrees across {cpus} CPUs, [1-9]\d* readings, [1-9]\d* handoffs", log), log
         assert f"[smp] {cpus} of {cpus} started CPUs online, {cpus - 1} idle" in log, log
         assert "[irq] timer verified: Local APIC" in log, log
         mode = "xAPIC" if "-x2apic" in " ".join(qemu_args) else "x2APIC"
@@ -479,6 +480,8 @@ def processors(cpus, label, accel="tcg", qemu_args=()):
         vm.command("acpi", f"Running {cpus}")
         vm.command("clear")
         tables = protections(vm)
+        assert re.search(rf"Other CPUs +{cpus - 1} x 5 stacks +All guards unmapped",
+                         vm.log()[offset:]), vm.log()[offset:]
         vm.command("memory", "MiB reserved")
         free, managed, fixed = frame_use(vm.log()[offset:])
         assert f"CPU stacks     {cpus - 1} CPUs, {(cpus - 1) * 48} frames" in vm.log()[offset:]

@@ -37,10 +37,15 @@ use core::{
     },
     time::Duration,
 };
-use realos::{clock::Instant, mailbox::Mailbox, stop::Member, wait::Doorbell};
+use realos::{
+    clock::{Counter, Instant, wait_until},
+    mailbox::Mailbox,
+    stop::Member,
+    wait::Doorbell,
+};
 
 /// Work for another CPU. It gets that CPU's block and returns one word.
-pub type Job = fn(&'static Cpu) -> u64;
+type Job = fn(&'static Cpu) -> u64;
 
 // A released CPU moves from RELEASED to STARTING when it arrives, to
 // READY once it can take jobs, then to ONLINE once its timer works, or
@@ -114,13 +119,15 @@ impl Cpu {
 
     /// A released CPU's block, with its stacks and descriptors.
     fn prepare(number: u32, apic: u32, stacks: [Stack; 5]) -> &'static Cpu {
-        let mut cpu = Box::new(Cpu::new(ptr::null(), number, RELEASED));
-        cpu.this = &raw const *cpu;
+        let cpu = Box::leak(Box::new(Cpu::new(ptr::null(), number, RELEASED)));
         cpu.apic = AtomicU32::new(apic);
         cpu.stack_top = stacks[0].top;
         cpu.stacks = stacks;
         cpu.tables.prepare(&stacks);
-        Box::leak(cpu)
+        // Derive GS's self pointer at the final address, after the
+        // exclusive initialization of the block and its tables.
+        cpu.this = &raw const *cpu;
+        cpu
     }
 
     pub fn number(&self) -> u32 {
@@ -189,7 +196,6 @@ pub fn number() -> u32 {
 static LIST: AtomicPtr<&'static Cpu> = AtomicPtr::new(ptr::null_mut());
 static COUNT: AtomicUsize = AtomicUsize::new(0);
 static ALONE: [&Cpu; 1] = [&BOOT_CPU];
-static RUNNING: AtomicUsize = AtomicUsize::new(1);
 
 /// Every CPU RealOS prepared, by number. The crash reporter reads this
 /// without locks.
@@ -203,7 +209,7 @@ pub fn all() -> &'static [&'static Cpu] {
 
 /// CPUs running kernel code: the boot CPU and every other online CPU.
 pub fn online() -> usize {
-    RUNNING.load(Acquire)
+    all().iter().filter(|c| c.online()).count()
 }
 
 // The kernel's page tables, published after the release alias is gone.
@@ -233,7 +239,14 @@ global_asm!(
     "mov rax, [rip + {root}]",
     "test rax, rax",
     "jz 2b",
+    // Match the boot CPU's switch. Base revision 4 does not guarantee
+    // CR4.PGE is clear. Invalidate global loader translations too.
+    "mov rcx, cr4",
+    "mov rdx, rcx",
+    "and rdx, -129",
+    "mov cr4, rdx",
     "mov cr3, rax",
+    "mov cr4, rcx",
     "mov rsp, [rbx + {stack}]",
     "xor ebp, ebp",
     "mov rdi, rbx",
@@ -281,14 +294,10 @@ fn fail(cpu: &Cpu, reason: &'static str) {
 }
 
 /// The first job of a released CPU: start its timer and check that it
-/// interrupts, as the boot CPU checks its own. Returns 0 once online.
+/// interrupts, as the boot CPU checks its own. Returns 0 on success.
 fn start(cpu: &'static Cpu) -> u64 {
     match start_timer(cpu) {
-        Ok(()) => {
-            RUNNING.fetch_add(1, AcqRel);
-            cpu.state.store(ONLINE, Release);
-            0
-        }
+        Ok(()) => 0,
         Err(reason) => {
             fail(cpu, reason);
             1
@@ -296,21 +305,38 @@ fn start(cpu: &'static Cpu) -> u64 {
     }
 }
 
-/// Jobs run with interrupts enabled.
+// Until we have checked the TSCs, never feed another CPU's raw clock
+// into the system-wide monotonic maximum or use the boot CPU's epoch.
+fn local_counter() -> Counter {
+    Counter {
+        base: clock::tsc(),
+        rate: clock::rate().expect("calibrated before CPU startup"),
+    }
+}
+
+/// Jobs run with interrupts enabled. A stalled TSC fails this CPU only.
 fn start_timer(cpu: &Cpu) -> Result<(), &'static str> {
     apic::start_timer()?;
-    let mut outcome = Ok(());
+    #[cfg(feature = "fault-tests")]
+    if cpu.number == 2 && boot::option("cpu-failures") {
+        apic::silence();
+    }
     for _ in 0..2 {
         let before = cpu.timer.load(Relaxed);
-        let now = clock::now();
-        apic::arm(now + Duration::from_millis(1), now);
-        if !hardware::wait(TIMER, || cpu.timer.load(Relaxed) > before) {
-            outcome = Err("no local timer interrupt");
-            break;
+        let delay = Duration::from_millis(1);
+        let local = local_counter();
+        apic::arm_after(delay, || local.reading_at(Instant::default() + delay));
+        let fired = wait_until(
+            || local.instant(clock::tsc()),
+            Instant::default() + TIMER,
+            || cpu.timer.load(Relaxed) > before,
+        );
+        apic::disarm();
+        if !fired? {
+            return Err("no local timer interrupt");
         }
     }
-    apic::disarm();
-    outcome
+    Ok(())
 }
 
 /// The wait primitives of an idle CPU. Its doorbell replaces masking as
@@ -361,47 +387,43 @@ fn idle(cpu: &'static Cpu) -> ! {
 
 /// Ask another CPU to run `job`. Returns a ticket for `collect`. Wakes
 /// the CPU with an IPI if it may be halted.
-pub fn post(cpu: &Cpu, job: Job) -> Result<u64, &'static str> {
+fn post(cpu: &Cpu, job: Job) -> Result<u64, &'static str> {
     if !cpu.ready() || cpu.number == number() {
         return Err("CPU not available");
     }
     let _turn = cpu.sender.lock();
-    let ticket = cpu.mailbox.post(job as usize).ok_or("CPU busy")?;
-    if cpu.doorbell.ring().is_some() {
-        apic::wake_cpu(cpu.apic());
-    }
-    Ok(ticket)
+    apic::wake_cpu(cpu.apic(), || {
+        let ticket = cpu.mailbox.post(job as usize).ok_or("CPU busy")?;
+        Ok((ticket, cpu.doorbell.ring().is_some()))
+    })
 }
 
 /// The result of a posted job, or an error once the clock reaches `limit`.
-pub fn collect(cpu: &Cpu, ticket: u64, limit: Instant) -> Result<u64, &'static str> {
+fn collect(cpu: &Cpu, ticket: u64, limit: Instant) -> Result<u64, &'static str> {
     let mut result = None;
-    realos::clock::wait_until(clock::now, limit, || {
+    wait_until(clock::now, limit, || {
         result = cpu.mailbox.result(ticket);
         result.is_some()
     })?;
     result.ok_or("no answer")
 }
 
-/// Run `job` on every online CPU at once, this one included. Returns how
-/// many CPUs ran it and the first error.
-fn everywhere(job: Job) -> (usize, Result<(), &'static str>) {
+/// Sum one count per online CPU, including this CPU. Even on error
+/// collect the remaining tickets before reusing any shared test state.
+/// Only the boot CPU dispatches jobs, and the online set is fixed here.
+fn everywhere(job: Job) -> Result<u64, &'static str> {
     let others: Vec<_> = all()
         .iter()
         .filter(|c| c.online() && c.number != number())
         .map(|c| (*c, post(c, job)))
         .collect();
-    job(this());
+    let mut total = Ok(job(this()));
     let limit = clock::after(ANSWER * 4);
-    let mut outcome = Ok(());
-    let mut ran = 1;
     for (cpu, ticket) in others {
-        match ticket.and_then(|t| collect(cpu, t, limit)) {
-            Ok(_) => ran += 1,
-            Err(e) => outcome = outcome.and(Err(e)),
-        }
+        let count = ticket.and_then(|t| collect(cpu, t, limit));
+        total = total.and_then(|sum| count.map(|n| sum + n));
     }
-    (ran, outcome)
+    total
 }
 
 /// Release every CPU Limine parked into RealOS's idle loop, as soon as
@@ -501,7 +523,7 @@ pub fn bring_up() {
     }
     let limit = clock::after(ARRIVAL);
     for cpu in &list[1..] {
-        let _ = realos::clock::wait_until(clock::now, limit, || cpu.state() >= READY);
+        let _ = wait_until(clock::now, limit, || cpu.state() >= READY);
         let n = cpu.number;
         if cpu
             .state
@@ -515,15 +537,26 @@ pub fn bring_up() {
     }
     // Each was halted since its release. Its first job's IPI wakes it.
     for cpu in &list[1..] {
-        if cpu.state() == READY
-            && let Err(e) = post(cpu, start).and_then(|t| collect(cpu, t, clock::after(ANSWER * 3)))
-        {
-            let _ = writeln!(Serial, "[smp] CPU {} did not start: {e}", cpu.number);
+        if cpu.state() != READY {
+            continue;
         }
-    }
-    for cpu in &list[1..] {
-        if cpu.online() {
-            check(cpu);
+        // Only the boot CPU admits a processor. A late timer result
+        // cannot change the online set after the checks have begun.
+        match post(cpu, start).and_then(|t| collect(cpu, t, clock::after(ANSWER * 3))) {
+            Ok(0) => match check(cpu) {
+                Ok(()) => {
+                    cpu.state.store(ONLINE, Release);
+                    let _ = writeln!(
+                        Serial,
+                        "[smp] CPU {} APIC {}: tagged work done after an IPI woke it",
+                        cpu.number,
+                        cpu.apic()
+                    );
+                }
+                Err(e) => fail(cpu, e),
+            },
+            Ok(_) => {} // The CPU recorded its own timer failure.
+            Err(e) => fail(cpu, e),
         }
     }
     if online() > 1 {
@@ -546,28 +579,23 @@ fn identify(_: &'static Cpu) -> u64 {
 
 /// Check that an idle CPU wakes on an IPI and runs work tagged with its
 /// own number and APIC ID.
-fn check(cpu: &Cpu) {
-    let n = cpu.number;
-    let idle = realos::clock::wait_until(clock::now, clock::after(ANSWER), || cpu.idle());
+fn check(cpu: &Cpu) -> Result<(), &'static str> {
+    if !wait_until(clock::now, clock::after(ANSWER), || cpu.idle())? {
+        return Err("CPU never idle");
+    }
     let wakes = cpu.wakes.load(Acquire);
-    let expected = (u64::from(n) << 32) | u64::from(cpu.apic());
-    let tag = post(cpu, identify).and_then(|t| collect(cpu, t, clock::after(ANSWER)));
+    let expected = (u64::from(cpu.number) << 32) | u64::from(cpu.apic());
+    let ticket = post(cpu, identify)?;
+    if collect(cpu, ticket, clock::after(ANSWER))? != expected {
+        return Err("wrong CPU tag");
+    }
     // The wakeup's handler may still be running after the job finished.
-    let woke = realos::clock::wait_until(clock::now, clock::after(ANSWER), || {
+    if !wait_until(clock::now, clock::after(ANSWER), || {
         cpu.wakes.load(Acquire) > wakes
-    });
-    let _ = match tag {
-        Ok(tag) if tag == expected && idle == Ok(true) && woke == Ok(true) => writeln!(
-            Serial,
-            "[smp] CPU {n} APIC {}: tagged work done after an IPI woke it",
-            cpu.apic()
-        ),
-        Ok(tag) => writeln!(
-            Serial,
-            "[smp] CPU {n} answered {tag:#x}, idle {idle:?}, woken {woke:?}"
-        ),
-        Err(e) => writeln!(Serial, "[smp] CPU {n} did no work: {e}"),
-    };
+    })? {
+        return Err("no wakeup interrupt");
+    }
+    Ok(())
 }
 
 // Clock agreement, as Linux's check_tsc_warp in arch/x86/kernel/tsc_sync.c
@@ -596,7 +624,6 @@ static AGREEMENT: Lock<Agreement> = Lock::new(
         error: None,
     },
 );
-static AGREE_UNTIL: AtomicU64 = AtomicU64::new(0);
 // Linux allows 20 ms for the first CPU of a package. All CPUs here share
 // one run.
 const AGREE: Duration = Duration::from_millis(20);
@@ -607,8 +634,14 @@ static LAST_READER: AtomicU32 = AtomicU32::new(u32::MAX);
 
 fn agree(_: &'static Cpu) -> u64 {
     let me = number();
-    let until = AGREE_UNTIL.load(Acquire);
-    loop {
+    #[cfg(feature = "fault-tests")]
+    if me == 3 && boot::option("clock-check") {
+        return 0;
+    }
+    let local = local_counter();
+    let mut sampled = false;
+    let mut paired = false;
+    let sample = || {
         for _ in 0..1000 {
             if LAST_READER.load(Relaxed) != me {
                 break;
@@ -616,29 +649,45 @@ fn agree(_: &'static Cpu) -> u64 {
             core::hint::spin_loop();
         }
         let mut a = AGREEMENT.lock();
-        // Serialized, so the reading follows taking the lock.
+        // Serialize after taking the lock. Count this CPU only once it
+        // has sampled on both sides of another CPU's reading.
         let now = clock::tsc();
-        if now >= until {
-            return 0;
-        }
         if a.readings > 0 && a.holder != me {
             a.handoffs += 1;
+            paired |= sampled;
         }
         a.behind = a.behind.max(a.last.saturating_sub(now));
         a.last = now;
         a.holder = me;
         a.readings += 1;
+        sampled = true;
         LAST_READER.store(me, Relaxed);
-    }
+        local.instant(now)
+    };
+    // Each CPU measures its own interval. A skewed counter cannot skip
+    // the test or extend it by the skew. wait_until also detects stalls.
+    let ran = wait_until(sample, Instant::default() + AGREE, || false);
+    u64::from(ran.is_ok() && paired)
 }
 
 fn agree_everywhere() -> Agreement {
+    // A timed-out job may still be writing to the previous run.
+    if all().iter().any(|c| c.online() && c.mailbox.busy()) {
+        return Agreement {
+            error: Some("CPU busy"),
+            ..Agreement::default()
+        };
+    }
     *AGREEMENT.lock() = Agreement::default();
-    AGREE_UNTIL.store(clock::reading_at(clock::after(AGREE)), Release);
-    let (cpus, outcome) = everywhere(agree);
+    LAST_READER.store(u32::MAX, Relaxed);
+    let outcome = everywhere(agree);
     let mut result = *AGREEMENT.lock();
-    result.cpus = cpus;
-    result.error = outcome.err();
+    result.cpus = online();
+    result.error = match outcome {
+        Ok(n) if n == result.cpus as u64 => None,
+        Ok(_) => Some("missing cross-CPU samples"),
+        Err(e) => Some(e),
+    };
     result
 }
 
@@ -732,6 +781,8 @@ fn allocate(_: &'static Cpu) -> u64 {
         (seed % n) as usize
     };
     let mut live: Vec<Vec<u8>> = Vec::new();
+    #[cfg(feature = "fault-tests")]
+    let mut inject = matches!(me, 0 | 2) && boot::option("heap-check");
     let mut overwritten = 0;
     let mut check = |block: Vec<u8>| {
         if block.iter().any(|&b| b != me) {
@@ -741,6 +792,12 @@ fn allocate(_: &'static Cpu) -> u64 {
     for _ in 0..STEPS {
         if live.len() < 16 && next(2) == 0 {
             live.push(alloc::vec![me; 1 + next(512)]);
+            // Damage one owned block per selected CPU in a disposable VM.
+            #[cfg(feature = "fault-tests")]
+            if inject {
+                live.last_mut().unwrap()[0] ^= 1;
+                inject = false;
+            }
         } else if !live.is_empty() {
             let index = next(live.len() as u64);
             check(live.swap_remove(index));
@@ -760,62 +817,85 @@ pub fn test(c: &mut crate::console::Console) {
         c.text(Ink::Error, "Only one CPU is running RealOS.\n");
         return;
     }
+    let started = boot::processors().map_or(1, |mp| mp.cpus().len());
+    if n < started {
+        c.styled(
+            Ink::Error,
+            format_args!(
+                "Testing {n} online CPUs. {} offline. Run cpus for details.\n",
+                started - n
+            ),
+        );
+    }
+    if all().iter().any(|c| c.online() && c.mailbox.busy()) {
+        c.text(
+            Ink::Error,
+            "Previous CPU work is still running. Try again.\n",
+        );
+        return;
+    }
     let mut passed = true;
     let mut row = |c: &mut crate::console::Console, ok: bool, args: fmt::Arguments<'_>| {
         passed &= ok;
         c.styled(if ok { Ink::Plain } else { Ink::Error }, args);
     };
     *COUNTER.lock() = 0;
-    let (ran, outcome) = everywhere(contend);
+    let lock = everywhere(contend);
     let total = *COUNTER.lock();
-    row(
-        c,
-        outcome.is_ok() && total == ran as u64 * INCREMENTS,
-        format_args!("Lock         {ran} CPUs x {INCREMENTS} increments, total {total}\n"),
-    );
-    let before = crate::heap::usage().map_or(0, |(used, _)| used);
-    let (ran, outcome) = everywhere(allocate);
-    let after = crate::heap::usage().map_or(0, |(used, _)| used);
-    row(
-        c,
-        outcome.is_ok() && after == before,
-        format_args!("Heap         {ran} CPUs x {STEPS} steps, no block overwritten, all freed\n"),
-    );
+    match lock {
+        Ok(_) => row(
+            c,
+            total == n as u64 * INCREMENTS,
+            format_args!("Lock         {n} CPUs x {INCREMENTS} increments, total {total}\n"),
+        ),
+        Err(e) => row(c, false, format_args!("Lock         incomplete: {e}\n")),
+    }
+    let used = || crate::heap::usage().expect("heap initialized").0;
+    let before = used();
+    let heap = everywhere(allocate);
+    let after = used();
+    match heap {
+        Ok(0) if before == after => row(
+            c,
+            true,
+            format_args!(
+                "Heap         {n} CPUs x {STEPS} steps, no block overwritten, all freed\n"
+            ),
+        ),
+        Ok(errors) => row(
+            c,
+            false,
+            format_args!(
+                "Heap         {errors} overwritten blocks, {before} -> {after} bytes used\n"
+            ),
+        ),
+        Err(e) => row(c, false, format_args!("Heap         incomplete: {e}\n")),
+    }
     let agreement = agree_everywhere();
     row(
         c,
         agreement.error.is_none() && agreement.behind == 0 && agreement.handoffs > 0,
         format_args!("Clock        {agreement}\n"),
     );
-    let mut answered = 0;
-    let mut woken = 0;
+    let mut verified = 0;
     for cpu in all().iter().filter(|c| c.online() && c.number != number()) {
         for _ in 0..WAKE_ROUNDS {
-            let wakes = cpu.wakes.load(Acquire);
-            if realos::clock::wait_until(clock::now, clock::after(ANSWER), || cpu.idle())
-                != Ok(true)
-            {
+            if let Err(e) = check(cpu) {
+                row(
+                    c,
+                    false,
+                    format_args!("Wakeups      CPU {}: {e}\n", cpu.number),
+                );
                 break;
             }
-            let answer = post(cpu, identify).and_then(|t| collect(cpu, t, clock::after(ANSWER)));
-            if answer == Ok((u64::from(cpu.number) << 32) | u64::from(cpu.apic())) {
-                answered += 1;
-            }
-            if realos::clock::wait_until(clock::now, clock::after(ANSWER), || {
-                cpu.wakes.load(Acquire) > wakes
-            }) == Ok(true)
-            {
-                woken += 1;
-            }
+            verified += 1;
         }
     }
     let expected = (n as u64 - 1) * WAKE_ROUNDS;
     row(
         c,
-        answered == expected && woken == expected,
-        format_args!(
-            "Wakeups      {answered} of {expected} jobs answered, {woken} IPIs woke idle CPUs\n"
-        ),
+        verified == expected,
+        format_args!("Wakeups      {verified} of {expected} jobs answered with an IPI wakeup\n"),
     );
     if passed {
         c.text(Ink::Prompt, "Sharing checks passed.\n");

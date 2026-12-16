@@ -16,9 +16,10 @@ On the Dell, the shell, editor and files run entirely in RAM. **Files last
 for one boot.** In QEMU, `make disk-run` adds a virtual NVMe data disk, and
 saved notes survive a power-off. `reboot` and `shutdown` end the session
 after asking, and `date` reads the firmware clock. Notes can grow to 1 MiB
-on the kernel heap and live in directories. As a first step toward
-installing RealOS on the Dell's SSD, `make drive-run` shows it reading a
-virtual drive's partition table without writing to it. The
+on the kernel heap and live in directories. `make drive-run` shows RealOS
+reading a virtual drive's partition table without writing to it. The
+[architecture](docs/ARCHITECTURE.md) describes the system RealOS is growing
+into: every core in use, programs and a desktop. The
 [roadmap](docs/ROADMAP.md) gives the next step.
 
 **Continuing development?** Start with [AGENTS.md](AGENTS.md) for project
@@ -207,8 +208,9 @@ The hardware report and `acpi` show the reason on the `Power off` line.
 The build creates an unsigned image file and never flashes a drive.
 UEFI and Limine load RealOS. The kernel requires an i8042-compatible
 keyboard for input and has no native USB stack, physical disk support or installer.
-Keep the internal SSD untouched. Photograph any failure and record the
-menu choice and numbered image.
+This build lists the internal SSD's controller but never reads or writes
+the drive. Photograph any failure and record the menu choice and numbered
+image.
 
 ## Build and verify
 
@@ -313,5 +315,6 @@ REALOS_USB=1 REALOS_IMAGE=target/RealOS-v0.1.1-b0003.raw scripts/qemu -serial st
   32-bit RGB framebuffer. The landscape, wordmark and moving stars are drawn
   in Rust in `kernel/scene.rs` and `kernel/flight.rs`.
 
-See the [design decisions](docs/DESIGN.md), [technical references](docs/REFERENCES.md)
-and [next task](docs/ROADMAP.md#next-task) before extending the kernel.
+See the [architecture](docs/ARCHITECTURE.md), [design decisions](docs/DESIGN.md),
+[technical references](docs/REFERENCES.md) and [next task](docs/ROADMAP.md#next-task)
+before extending the kernel.

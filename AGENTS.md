@@ -1,9 +1,13 @@
 # Working on RealOS
 
 RealOS is a Rust hobby OS for the joy of using a computer you built.
-The owner has booted it from USB on a Dell Latitude 5520. Each milestone
-should give them something they can try, from typing a note to opening a
-window. Prioritize correctness, stability and a quick response to input.
+The owner has booted it from USB on a Dell Latitude 5520. The long-term
+goal is a real, modern OS: every CPU core in use, programs running side by
+side in protected memory, a graphical desktop, and a system that is fast
+yet stable on current Intel and AMD PCs. [The architecture](docs/ARCHITECTURE.md)
+describes it. The owner prefers doing it right to doing it fast. Each
+milestone should still give them something they can try. Prioritize
+correctness, stability and a quick response to input.
 
 ## Start here
 
@@ -11,9 +15,10 @@ window. Prioritize correctness, stability and a quick response to input.
    `git log -5 --oneline`. Preserve unrelated work. All development
    happens on `main`. The original local history and its `v0.1.1-b0003`
    Dell baseline tag predate the public repository. Don't base new work on them.
-2. Read [the roadmap](docs/ROADMAP.md) for the current milestone, next task
-   and acceptance checks. When asked to continue, start with its first open
-   task unless the owner gives a different priority.
+2. Read [the architecture](docs/ARCHITECTURE.md) for where the system is
+   going, and [the roadmap](docs/ROADMAP.md) for the current milestone, next
+   task and acceptance checks. When asked to continue, start with its first
+   open task unless the owner gives a different priority.
 3. Use the [README](README.md) for setup, commands and the source map.
    Read the relevant [design decisions](docs/DESIGN.md) before changing
    kernel behavior. [Technical references](docs/REFERENCES.md) cover
@@ -29,11 +34,24 @@ in QEMU. Both run targets build a new numbered image.
 - Agents may make substantial engineering decisions. Explain the reason,
   tradeoffs and verification for a major change in the design notes. Ask
   when an owner preference or consequential change of scope matters.
-- Favor simple, familiar designs. The current kernel is monolithic Rust
-  with a small assembly boundary. There is no required POSIX, Unix or
-  Linux compatibility. C, assembly, crates and firmware are options when
-  they help. Keep hardware assumptions near the driver. Cite the relevant
-  source revision or specification section and track notices for reused work.
+- Build for the architecture, not only for the next demo. Before writing
+  code, check that it would survive several CPUs, preemption, user
+  programs and hardware other than the Dell. A shortcut that would not is
+  a stopgap: add it to the architecture's table with the step that will
+  replace it, and keep it small. If a step can't fit the architecture,
+  propose a change to the architecture instead of working around it.
+- Favor simple, familiar designs. The kernel is monolithic Rust with a
+  small assembly boundary, with drivers inside it. RealOS has its own
+  system interface. Linux or POSIX binary compatibility is a non-goal.
+  C, assembly, crates and firmware are options when they help, and open-source
+  code may be ported. Keep hardware assumptions near the driver. Cite the
+  relevant source revision or specification section and track notices for
+  reused work. Copy only code under a permissive license until the owner
+  chooses a [project license](docs/ARCHITECTURE.md#licensing).
+- Target modern hardware: UEFI, ACPI, PCI Express, NVMe, xHCI and
+  multicore x86-64 CPUs about as new as the Dell. Don't add support for
+  legacy hardware such as BIOS boot, floppy or optical drives, IDE or
+  spinning disks.
 - Prefer current stable Rust and tools. Check for updates at milestone
   boundaries or toolchain changes, including binaries under `.tools/bin/`
   when present. Pin tested versions and document exceptions in
@@ -48,11 +66,11 @@ in QEMU. Both run targets build a new numbered image.
 
 ## Storage and hardware
 
-Use regular image files and disposable guests. Start persistence on a
-separate, disposable QEMU data disk. Keep the boot image in snapshot mode.
-Leave the internal SSD alone. Erasing it for the [planned installation](docs/ROADMAP.md#installing-on-the-dells-ssd)
-is a separate owner decision.
-Building an image does not authorize writing a physical drive.
+Develop storage on regular image files and disposable QEMU guests. Keep
+the boot image in snapshot mode. Reading the Dell's internal SSD is
+allowed. Writing or erasing it, as the [installation](docs/ROADMAP.md#v080-installation)
+plans, needs the owner's go-ahead at the time. Nothing on the SSD needs to
+be kept. Building an image does not authorize writing a physical drive.
 
 `HARDWARE.md` and `raw/` are optional, ignored local material with unique
 identifiers. Keep reports, raw dumps and machine-specific identifiers out

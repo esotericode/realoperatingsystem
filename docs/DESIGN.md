@@ -25,7 +25,9 @@ console available even if the compositor fails.
 
 RealOS runs a modular monolithic Rust kernel on one boot CPU. Keep privileged
 operations in the platform layer and prefer ordinary, testable Rust elsewhere.
-Avoid a general driver framework until we have a second use for it.
+These boundaries describe the kernel today. The [architecture](ARCHITECTURE.md)
+describes where they are going, including several CPUs, threads, user
+programs and a driver model, and which of today's choices are stopgaps.
 
 - **Boot.** Use Limine to load a freestanding x86-64 ELF through UEFI. Validate
   the boot protocol and framebuffer layout before drawing. Treat the memory
@@ -473,7 +475,7 @@ new QEMU process.
 ### Choices
 
 - **NVMe.** The Dell's SSD is an NVMe 1.4 drive. QEMU emulates NVMe, so
-  this driver can grow into the one the [installation](ROADMAP.md#installing-on-the-dells-ssd)
+  this driver can grow into the one the [installation](ROADMAP.md#v080-installation)
   needs. A virtio disk would have been simpler but would have been thrown away.
 - **Only QEMU's controller.** This step drives PCI ID `1b36:0010` alone.
   After Identify Controller, only a drive with the launcher's
@@ -481,8 +483,8 @@ new QEMU process.
   [read-only](#read-only-drives). The launcher
   checks for a separate regular image and creates it exclusively if missing.
   `disk` lists any other NVMe controller, including the Dell's, and the
-  driver never maps or resets it. The installation steps remove this
-  interlock deliberately, after a read-only test on the Dell.
+  driver never maps or resets it. [Roadmap step 8](ROADMAP.md#v050-devices)
+  starts other controllers, including the Dell's, in read-only mode.
 - **Legacy PCI configuration ports.** Mechanism #1 (`0xCF8` and `0xCFC`)
   reaches the first 256 bytes of every function on q35, i440fx and the
   Dell, and it needs no mapping. That covers the header and BARs. Use ACPI
@@ -491,7 +493,8 @@ new QEMU process.
   multi-function devices: 8,192 reads at most.
 - **Polling.** One command at a time, from the foreground, with legacy
   interrupts masked in the command register and MSI left off. No new
-  interrupt route is needed and interrupt handlers stay unchanged.
+  interrupt route is needed and interrupt handlers stay unchanged. This is
+  a stopgap. Roadmap step 8 moves NVMe to MSI-X and asynchronous requests.
 - **The whole tree on the disk.** The roadmap suggested mounting the
   disk at `/disk` and keeping everything else in RAM. Persisting the whole
   tree is simpler and matches the installed end state, where everything
@@ -589,9 +592,9 @@ tests cover PCI scanning and filtering for other vendors.
 
 ## Read-only drives
 
-Step 1 of the [installation](ROADMAP.md#installing-on-the-dells-ssd)
-reads the partition table of a QEMU drive without writing to it. Step 2
-reads the Dell's SSD the same way.
+RealOS reads the partition table of a QEMU drive without writing to it.
+[Roadmap step 8](ROADMAP.md#v050-devices) reads the Dell's SSD the same
+way, through the interrupt-driven driver.
 
 ### Choices
 
@@ -617,7 +620,7 @@ reads the Dell's SSD the same way.
   time it runs.
 - **No repair.** UEFI 2.11 §5.3.2 says software must restore a damaged
   copy from the good one. RealOS reports the damage and lists the good
-  copy. Writing partition tables waits for installation step 3.
+  copy. Writing partition tables waits for the installer, roadmap step 16.
 
 ### Partition table reader
 
@@ -658,17 +661,21 @@ the boot image an explicit boot index.
 
 ### Decisions for the Dell's SSD
 
+These decisions were made for the polled driver. Roadmap step 8 revisits
+the first two when NVMe moves to MSI-X and ECAM.
+
 - **No MSI-X.** The driver polls with interrupts masked.
 - **No ACPI MCFG.** The legacy configuration ports reach the header and
   BARs, which are all the driver reads.
 - **No Host Memory Buffer.** A drive uses host memory only after the host
   enables it with Set Features (feature 0Dh), which `nvme::permitted`
   refuses. Whether a DRAM-less drive reads fast enough without it is for
-  step 2 to observe. That step shows the size the drive requests.
+  roadmap step 8 to observe. That step shows the size the drive requests.
 - **Timeouts before the timer.** `hardware::wait` counts timer ticks or,
   without a timer, a TSC budget that assumes at most 10 GHz. In the
   hardware check, which runs before the timer starts, a 5-second limit
-  stays bounded but can last about 20 seconds at 2.5 GHz.
+  stays bounded but can last about 20 seconds at 2.5 GHz. Roadmap step 1
+  replaces both with deadlines on a calibrated clock.
 
 ### Verification
 
@@ -700,5 +707,6 @@ short explanation of the tradeoff. Use reviewed crates, C, assembly and
 firmware where useful. Study existing drivers and preserve provenance when
 reusing code. The public [repository](https://github.com/esotericode/realoperatingsystem)
 begins with the reviewed source and documentation. The project has no
-license of its own yet. Preserve third-party notices and keep machine-specific
-identifiers local.
+license of its own yet. Until it has one, copy only permissively licensed
+code, as the [architecture](ARCHITECTURE.md#licensing) explains. Preserve
+third-party notices and keep machine-specific identifiers local.

@@ -299,18 +299,21 @@ The owner reported that all tests passed on the Latitude 5520, including
 input, for `v0.2.1-b0053`. See the [hardware record](DESIGN.md#hardware-record)
 for the build ID and evidence. The next task is [threads on every CPU](#next-task).
 
-**Pending: threads on `v0.2.1-b0058`**, displayed kernel ID
-`68ac615ac1ad82f4`. It adds [threads on the boot CPU](#threads-on-one-cpu)
-and passed every QEMU suite. On the Dell, choose **RealOS shell** and try:
+**Pending: threads on `v0.2.1-b0063`**, displayed kernel ID
+`adab104d4baf8399`. It adds [threads on the boot CPU](#threads-on-one-cpu)
+that share it fairly and can be stopped while they wait, and it passed
+every QEMU suite. It replaces `b0058`, whose woken threads could take
+most of the CPU. On the Dell, choose **RealOS shell** and try:
 
-1. `spin 2`, then `threads`. Two spin threads should be listed as
-   `ready`, with growing `Work` and `CPU time`.
+1. `spin 1` and `nap 1`, wait about five seconds, then `threads`. Both
+   should have growing `Work`, and their `CPU time` should be close:
+   the smaller at least half the larger.
 2. Type a long `echo` line quickly, then run `flight` for a few seconds
    and press Esc. Typing and the stars should feel as smooth as before.
-3. `threads` again. Both spin threads should have more work and CPU
-   time. Photograph this screen.
-4. `stop all` should print `Stopped 2 threads.` Then run `selftest` as
-   below and photograph the totals.
+3. `threads` again. Photograph this screen.
+4. `park 1`, then `threads`. The park thread should be `waiting`.
+   `stop all` should print `Stopped 3 threads.` at once. Then run
+   `selftest` as below and photograph the totals.
 
 Report anything that feels slower than b0053, any missed key and the
 build label on screen.

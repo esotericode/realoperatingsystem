@@ -1065,10 +1065,11 @@ After `stop all` the heap returns to its earlier use. A second round
 reuses the same stack slots, and the free frame count is unchanged.
 
 The fairness check then runs `spin 1` and `nap 1` for three seconds and
-requires the smaller share to be at least half the larger one. In QEMU
-the busy thread got 1.88 s and the napping thread 1.85 s. The same check
-against an image built with the previous policy measured 0.39 s and
-3.34 s, so it would have caught that policy. A `park` thread then shows
+requires the smaller share to be at least half the larger one. For
+`b0063` the busy and napping threads got 1.87 s and 1.86 s in QEMU, and
+2.11 s and 1.61 s on the PIC path, where naps last until the next PIT
+tick. The same check against an image built with the previous policy
+measured 0.39 s and 3.34 s, so it would have caught that policy. A `park` thread then shows
 as waiting, and `stop` ends its wait and releases its memory. The idle
 prompt then arms no timer. With two CPUs, `cpus test` passes while both
 threads spin. `make usb-test` repeats the thread checks from the USB

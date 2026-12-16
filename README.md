@@ -17,7 +17,7 @@ tests passed on the Latitude 5520, including the input test. See the
 [hardware record](docs/DESIGN.md#hardware-record) for this run and
 earlier USB boot, editing, restart and shutdown results.
 
-**New since `v0.2.1-b0058`.** The boot CPU's [preemptible
+**New in `v0.2.1-b0063`.** The boot CPU's [preemptible
 threads](docs/DESIGN.md#threads) now share it [fairly](docs/DESIGN.md#scheduling-policy),
 even when one wakes every few milliseconds. Type `spin 1` and `nap 1`, then `threads`
 a few times: the busy thread and the napping one gain about the same

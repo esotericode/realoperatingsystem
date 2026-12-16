@@ -8,6 +8,7 @@ mod aml;
 mod editor;
 pub mod files;
 pub mod frames;
+pub mod gpt;
 pub mod heap;
 pub mod i8042;
 mod keyboard;
@@ -20,6 +21,7 @@ pub mod rtc;
 #[cfg(test)]
 mod scarce;
 pub mod store;
+pub mod units;
 
 pub use editor::{Editor, LIMIT as LINE_LIMIT, Line};
 pub use keyboard::{Key, Keyboard};

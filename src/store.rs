@@ -41,10 +41,8 @@ pub trait Disk {
     fn flush(&mut self) -> Result<()>;
 }
 
-/// CRC-32C, reflected polynomial 0x82F63B78, as used by iSCSI and ext4.
-#[derive(Clone, Copy)]
-pub struct Crc(u32);
-const TABLE: [u32; 256] = {
+/// The lookup table of a reflected CRC-32 with this reversed polynomial.
+pub(crate) const fn crc_table(polynomial: u32) -> [u32; 256] {
     let mut table = [0; 256];
     let mut i = 0;
     while i < 256 {
@@ -52,7 +50,7 @@ const TABLE: [u32; 256] = {
         let mut bit = 0;
         while bit < 8 {
             crc = if crc & 1 != 0 {
-                (crc >> 1) ^ 0x82f6_3b78
+                (crc >> 1) ^ polynomial
             } else {
                 crc >> 1
             };
@@ -62,14 +60,23 @@ const TABLE: [u32; 256] = {
         i += 1;
     }
     table
-};
+}
+/// One byte of a reflected CRC-32.
+pub(crate) fn crc_step(table: &[u32; 256], crc: u32, byte: u8) -> u32 {
+    table[((crc ^ u32::from(byte)) & 0xff) as usize] ^ (crc >> 8)
+}
+
+/// CRC-32C, reflected polynomial 0x82F63B78, as used by iSCSI and ext4.
+#[derive(Clone, Copy)]
+pub struct Crc(u32);
+static TABLE: [u32; 256] = crc_table(0x82f6_3b78);
 impl Crc {
     pub const fn new() -> Self {
         Self(!0)
     }
     pub fn update(&mut self, bytes: &[u8]) {
         for &b in bytes {
-            self.0 = TABLE[((self.0 ^ u32::from(b)) & 0xff) as usize] ^ (self.0 >> 8);
+            self.0 = crc_step(&TABLE, self.0, b);
         }
     }
     pub fn value(self) -> u32 {

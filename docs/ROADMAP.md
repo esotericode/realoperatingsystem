@@ -1,13 +1,15 @@
 # RealOS roadmap
 
-**Next task — read a partition table from a virtual NVMe drive, read-only.**
+**Next task — read the Dell's SSD, read-only (installation step 2). Ask
+the owner before its first Dell test.**
 
 **v0.2.0 is complete.** In QEMU, the owner can write a note, turn off the
 virtual machine, start it again and read the same note. On the Dell, the
 owner confirmed `reboot` and reported that `shutdown` powered it off. The
 next milestone prepares the
 [installation on the Dell's SSD](#installing-on-the-dells-ssd), starting
-with read-only steps.
+with read-only steps. Step 1 is done in QEMU: `make drive-run` lists a
+virtual drive's partitions without writing to it.
 
 ## Starting point
 
@@ -30,51 +32,55 @@ test independently. Record major choices in [DESIGN.md](DESIGN.md).
 
 ## Next task
 
-Installation step 1: list the partitions of a virtual NVMe drive without
-writing to it. Erasing the Dell's SSD is a later owner decision. Nothing
-in this step may write to any drive.
+Installation step 2: list the Dell SSD's model, capacity and partitions
+without writing to it. Step 1 built the reader and the read-only driver
+mode in QEMU. See [Read-only drives](DESIGN.md#read-only-drives).
+
+**Ask the owner first.** AGENTS.md says to leave the internal SSD alone.
+This step resets the SSD's controller and reads it for the first time.
+That is read-only but still a change of scope. Agree on it before
+delivering a build that touches the SSD. Erasing it remains a separate,
+later decision.
 
 **Where to begin**
 
-1. Put a GPT reader in `src/` with host tests, beside
-   [src/store.rs](../src/store.rs). Check the protective MBR, the primary
-   header at LBA 1 (signature, revision, header CRC-32, entry size and
-   count, entry-array CRC-32) and the backup header at the last LBA. List
-   used entries with type GUID, name and LBA range. GPT uses the IEEE
-   CRC-32, not the CRC-32C of RealOS's own format. Reject overlaps and
-   entries outside the usable range. Reading a damaged table must never
-   panic.
-2. Give [kernel/disk.rs](../kernel/disk.rs) a read-only mode in which
-   Write and Flush fail in the driver itself. Open any drive other than
-   the RealOS data disk in this mode. Keep the interlock that drives only
-   QEMU's controller (`1b36:0010`) for this step.
-3. Show the partitions in `disk`. Attach a copy of the numbered USB image,
-   which is already GPT with an EFI system partition, as a second NVMe
-   drive, for example with a new `REALOS_DRIVE` launcher variable. The
-   boot image itself stays in snapshot mode.
+1. In [kernel/disk.rs](../kernel/disk.rs), widen the `ALLOWED` interlock.
+   QEMU's controller may still become the data disk. Any other NVMe
+   controller starts with write permission withheld, whatever its serial.
+   Put that rule in `src/nvme.rs` beside `permitted`, with a host test.
+   `nvme::permitted` stays the single enforcement point.
+2. Read HMPRE and HMMIN from Identify Controller (bytes 272-279, in 4 KiB
+   units) and show them in `disk`. Never enable the buffer.
+3. Show the drive in `disk` and in the hardware check. Show the model and
+   never the serial number, which identifies the machine. The hardware
+   check runs after paging and the heap but before the timer, so read the
+   [timeout note](DESIGN.md#decisions-for-the-dells-ssd). Keep its existing
+   lines, including `Stopped before keyboard and timer setup`.
 
 **Decisions to record in DESIGN.md**
 
-- How a read-only drive is selected and how the driver enforces it.
-- Whether the Dell's SSD needs anything beyond step 6's polled driver.
-  Polling needs no MSI-X. The driver reaches PCI configuration space
-  through ports `0xcf8` and `0xcfc`, so ACPI MCFG matters only for
-  extended capabilities. A DRAM-less drive may request a Host Memory
-  Buffer. The host can decline it, at some cost in speed. Step 2 reads
-  the drive's own request.
+- Whether the shell starts the SSD at every boot, as it does QEMU's
+  drives, or only when `disk` runs.
+- What the Dell reported: model, sector size, MDTS and the requested Host
+  Memory Buffer. Record no serial numbers.
 
 **Acceptance checks**
 
-- Host tests cover a valid GPT, a damaged primary with a good backup,
-  bad CRCs, overlapping or out-of-range entries, and truncated tables.
-- In QEMU, `disk` lists the USB image's partitions on a second drive, and
-  the image's hash is unchanged afterwards. The data disk and RAM-only
-  boots behave as before.
-- Run the [existing checks](../AGENTS.md#verify-the-change).
+- Host tests show that only QEMU's controller with the data disk's serial
+  can be written.
+- `make smoke` passes unchanged. QEMU cannot emulate another vendor, so the
+  host test carries that rule.
+- On the Dell, the hardware check and `disk` list the SSD's partitions and
+  say `read-only`. If the Dell's Linux is still installed, compare the list
+  with `sudo fdisk -l /dev/nvme0n1` there before any erasure. Linux should
+  still boot afterwards.
+- Run the [existing checks](../AGENTS.md#verify-the-change) and deliver a
+  numbered USB build.
 
 ## Pending hardware session
 
 `v0.2.0-b0026` is the v0.2.0 release. Nothing in it needs a new Dell test.
+Installation step 1 runs only in QEMU, so it adds no Dell test either.
 If the owner tries it, record the results with the image number and
 kernel ID in the [hardware record](DESIGN.md#hardware-record).
 
@@ -124,13 +130,15 @@ erase its internal NVMe SSD and make RealOS the only system on it. Nothing
 on the SSD needs to be kept. Development happens on a separate computer.
 The owner decides when it is time. Until then, leave the SSD alone.
 
-Take these steps in order. Each one needs the one before it. Step 1 is
+Take these steps in order. Each one needs the one before it. Step 2 is
 the [next task](#next-task).
 
-1. **Read the drive in QEMU.** Step 6's [NVMe driver](DESIGN.md#data-disk)
-   already identifies QEMU's drive, reads and writes it and flushes after
-   every save. Add a read-only mode and read a partition table. Decide
-   whether the Dell needs MSI-X, ACPI MCFG or the drive's Host Memory Buffer.
+1. **Read the drive in QEMU.** Done in QEMU. The driver has a
+   [read-only mode](DESIGN.md#read-only-drives) enforced at command
+   submission, and `disk` lists GPT partitions at 512 and 4,096 bytes per
+   sector. The Dell needs neither MSI-X nor ACPI MCFG, and the driver never
+   enables a Host Memory Buffer. `make smoke` checks four drives byte for
+   byte.
 2. **Read the Dell's SSD.** Allow the Dell's controller in read-only mode.
    Show the drive's model, size and partitions in the hardware check. Keep
    this hardware test read-only.

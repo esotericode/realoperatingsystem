@@ -476,8 +476,9 @@ new QEMU process.
   this driver can grow into the one the [installation](ROADMAP.md#installing-on-the-dells-ssd)
   needs. A virtio disk would have been simpler but would have been thrown away.
 - **Only QEMU's controller.** This step drives PCI ID `1b36:0010` alone.
-  After Identify Controller, the driver requires the launcher's
-  `realos-data` serial before accessing the namespace. The launcher
+  After Identify Controller, only a drive with the launcher's
+  `realos-data` serial may be written. Every other drive is
+  [read-only](#read-only-drives). The launcher
   checks for a separate regular image and creates it exclusively if missing.
   `disk` lists any other NVMe controller, including the Dell's, and the
   driver never maps or resets it. The installation steps remove this
@@ -506,7 +507,7 @@ address width and outside every memory map entry other than reserved ones.
 OVMF places QEMU's at 512 GiB. Doorbells for queues 0 and 1 must fit the
 two pages.
 
-It takes 21 frames from the pool for the boot: four queue pages, a 64 KiB
+Each controller takes 21 frames from the pool for the boot: four queue pages, a 64 KiB
 bounce buffer and one PRP list page that permanently lists bounce pages
 1-15. Data is copied through the bounce buffer, so heap buffers never need
 physical addresses. The driver requires the NVM command set, 4 KiB memory
@@ -583,8 +584,114 @@ wherever RealOS must not write. Probes also passed with 4 KiB sectors and
 on the i440fx machine.
 
 Real hardware and transfers with an MDTS below 64 KiB still need testing.
-QEMU checks that a controller with the wrong serial is refused. Host
+QEMU checks that a controller with the wrong serial is read-only. Host
 tests cover PCI scanning and filtering for other vendors.
+
+## Read-only drives
+
+Step 1 of the [installation](ROADMAP.md#installing-on-the-dells-ssd)
+reads the partition table of a QEMU drive without writing to it. Step 2
+reads the Dell's SSD the same way.
+
+### Choices
+
+- **The serial decides.** RealOS starts up to five of QEMU's NVMe
+  controllers at boot. The first whose Identify Controller data carries
+  the launcher's `realos-data` serial becomes the data disk. Every other
+  drive starts read-only, including a second `realos-data`. The caller of
+  `Controller::start` grants or withholds write permission, and `reset()`
+  allows writes only when that permission and the serial agree. Each reset
+  withdraws the permission first.
+- **Enforced at submission.** `run()` passes every command through
+  `nvme::permitted` before it enters a queue. A read-only drive may be
+  identified, receive its I/O queue pair and be read. Write, Flush and any
+  other opcode return an error without reaching the controller. The
+  partition reader sees a drive only through `gpt::Sectors`, which has no
+  write method. The launcher's `REALOS_DRIVE` also has QEMU refuse writes.
+- **Sectors, not blocks.** GPT counts in the drive's logical blocks, so
+  the driver now reads whole sectors of 512 to 4,096 bytes. RealOS's own
+  format still uses 4 KiB blocks on the same path. A drive whose size is
+  not a whole number of blocks can be read but cannot be the data disk.
+- **Read on request.** The boot only identifies the drives and prints a
+  line only for one that failed to start. `disk` reads the tables each
+  time it runs.
+- **No repair.** UEFI 2.11 §5.3.2 says software must restore a damaged
+  copy from the good one. RealOS reports the damage and lists the good
+  copy. Writing partition tables waits for installation step 3.
+
+### Partition table reader
+
+[src/gpt.rs](../src/gpt.rs) follows UEFI 2.11 chapter 5 and allocates
+nothing. LBA 0 needs the 0xAA55 signature and a record of type 0xEE. Like
+Linux, RealOS accepts a hybrid MBR whose other records describe
+partitions. A header needs the `EFI PART` signature, revision 1.0, a size
+from 92 bytes to one sector, a matching CRC-32 and its own LBA. Its usable
+range must lie on the drive, clear of LBA 0 and the header. Entries must
+be 128 × 2ⁿ bytes and at most 4 KiB, in an array of at most 1 MiB that lies
+between its header and the usable range as §5.3.1 requires. The array's
+CRC must match. Used entries have a nonzero type GUID and lie inside the
+usable range without overlapping. The reader lists up to 128 and refuses a
+table with more. A wrong checksum is reported before a bad entry. Like
+Linux, it ignores reserved fields.
+
+The array is streamed through a 4 KiB stack buffer. The 16 KiB result
+holds the listed entries. The primary at LBA 1 is used when valid. Its
+AlternateLBA must name a backup after the usable range that agrees with it
+on the usable range, disk GUID, entry count and size and array CRC, and
+that points back to LBA 1. A disagreement is reported but does not hide the
+table. If the primary fails, the backup at the last LBA is used. If both
+fail, `disk` shows the primary's reason. The specification calls the
+checksum only a "32-bit CRC". GPT tools use the IEEE 802.3 CRC-32.
+
+### Firmware writes
+
+OVMF restores a damaged primary table during boot, before RealOS runs,
+as §5.3.2 directs. With Fedora's edk2-ovmf 20261117-3.fc45 on QEMU 11.1.4,
+a header with one changed byte came back to its original contents. Firmware
+that follows the specification may do the same to the Dell's SSD. RealOS's
+read-only promise covers only RealOS. The smoke test therefore attaches its
+damaged drive read-only.
+
+The same firmware booted the USB image from an attached drive in
+preference to the boot image. [scripts/qemu](../scripts/qemu) now gives
+the boot image an explicit boot index.
+
+### Decisions for the Dell's SSD
+
+- **No MSI-X.** The driver polls with interrupts masked.
+- **No ACPI MCFG.** The legacy configuration ports reach the header and
+  BARs, which are all the driver reads.
+- **No Host Memory Buffer.** A drive uses host memory only after the host
+  enables it with Set Features (feature 0Dh), which `nvme::permitted`
+  refuses. Whether a DRAM-less drive reads fast enough without it is for
+  step 2 to observe. That step shows the size the drive requests.
+- **Timeouts before the timer.** `hardware::wait` counts timer ticks or,
+  without a timer, a TSC budget that assumes at most 10 GHz. In the
+  hardware check, which runs before the timer starts, a 5-second limit
+  stays bounded but can last about 20 seconds at 2.5 GHz.
+
+### Verification
+
+Host tests cover valid tables at 512 and 4,096 bytes per sector, unused
+slots, names and GUIDs, and every header rule. One test flips each byte
+of either copy's header and array and checks that the table survives from
+the other copy. Another sets every byte of both headers and arrays to four
+values, with and without a valid header checksum, and truncates the drive
+at every length. Read errors, bad entries, too many partitions and drives
+without a GPT are also tested. The test drive fails any read past its end.
+Eight deliberate bugs in the reader each failed a test. The ignored
+`gpt::tests::replay` test listed sfdisk tables at both sector sizes and
+the b0026 USB image exactly as sfdisk did. Another test checks the NVMe
+allowlist for every opcode.
+
+`make smoke` boots four read-only drives in front of a data disk. They
+hold sfdisk tables at 512 and 4,096 bytes per sector, a damaged primary and
+no table. The test formats the data disk and writes to it, checks every
+line of `disk` and confirms each drive image is byte-for-byte unchanged.
+QEMU allows writes to two of them, so only RealOS's driver protects them.
+
+Untested: other vendors' controllers, real hardware, MDTS below 64 KiB,
+hybrid MBRs in QEMU, and tables with more than 128 partitions in QEMU.
 
 ## Project stewardship
 

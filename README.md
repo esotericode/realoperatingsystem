@@ -16,8 +16,10 @@ On the Dell, the shell, editor and files run entirely in RAM. **Files last
 for one boot.** In QEMU, `make disk-run` adds a virtual NVMe data disk, and
 saved notes survive a power-off. `reboot` and `shutdown` end the session
 after asking, and `date` reads the firmware clock. Notes can grow to 1 MiB
-on the kernel heap and live in directories. The [roadmap](docs/ROADMAP.md)
-continues toward installing RealOS on the Dell's SSD.
+on the kernel heap and live in directories. As a first step toward
+installing RealOS on the Dell's SSD, `make drive-run` shows it reading a
+virtual drive's partition table without writing to it. The
+[roadmap](docs/ROADMAP.md) gives the next step.
 
 **Continuing development?** Start with [AGENTS.md](AGENTS.md) for project
 goals, engineering decisions, verification and build numbering. All
@@ -139,8 +141,30 @@ RealOS formats only a disk that reads as all zeros, from 1 MiB to
 `target/data.img` to start over. `cargo clean` deletes it too, along with
 the rest of `target/`.
 
-This build accepts only QEMU's NVMe controller with the launcher's
+This build writes only to QEMU's NVMe controller with the launcher's
 `realos-data` serial. The Dell's internal SSD is listed by `disk` and left alone.
+
+## Look at another drive
+
+`make drive-run` builds the numbered USB image and boots QEMU with it as
+a second NVMe drive, beside the data disk. Type `disk`. Under the data
+disk, RealOS lists the drive as `read-only` with its partition table:
+
+```text
+Drive        NVMe at 00:02.0    QEMU NVMe Ctrl    read-only
+Capacity     128 MiB    512-byte sectors
+Partitions   GPT    1 of 128 entries used
+  #  Start      Size       Type                Name
+  1  1 MiB      126 MiB    EFI system          RealOS
+```
+
+To read a different image, set `REALOS_DRIVE=path/to/image` for
+[scripts/qemu](scripts/qemu). Any regular file in whole 512-byte sectors
+works, including the boot image. RealOS sends a read-only drive no write
+commands, and QEMU refuses writes to it as well. If the primary partition
+table is damaged, `disk` says so and lists the backup copy. RealOS repairs
+nothing. QEMU's firmware does repair a damaged table on a drive it may
+write, as the UEFI specification asks, so the launcher keeps it read-only.
 
 ## If the kernel stops
 
@@ -218,18 +242,19 @@ make -j1 check smoke crash-test usb-test
 | `make image` | Build a 32 MiB FAT image in `target/RealOS-v*.img` with Limine and the release kernel. |
 | `make run` | Launch it with QEMU software emulation, 256 MiB RAM, one CPU and serial logs in the terminal. |
 | `make disk-run` | Launch it with a persistent 64 MiB NVMe data disk at `target/data.img`, created if missing. |
+| `make drive-run` | Also attach the numbered USB image as a read-only NVMe drive. `disk` lists its partitions. |
 | `make run ACCEL=kvm RESOLUTION=1920x1080` | Try hardware virtualization and a larger display on a KVM host. |
 | `make usb-image` | Build and check a 128 MiB GPT image with a FAT32 EFI system partition at `target/RealOS-v*.raw`. |
 | `make usb-run` | Boot this image through an emulated xHCI controller in QEMU. |
 | `make usb-test` | Test the report and normal shell with eight virtual CPUs, the PIC shell with one, polling without a timer and the report without either device. |
-| `make test` | Run ACPI, frame allocator, heap, paging, keyboard, path, file, editor, PCI, NVMe and disk format tests on the host. |
+| `make test` | Run ACPI, frame allocator, heap, paging, keyboard, path, file, editor, PCI, NVMe, partition table and disk format tests on the host. |
 | `make check` | Run those tests, Rust formatting checks and Clippy on host and kernel code. |
-| `make smoke` | Exercise the shell, hardware probes, files and directories, including a note larger than 4 KiB, through QEMU keyboard events, screen captures and the serial log. Then read a guest clock that starts just before a leap-day midnight, restart the guest four times in two machines and check each fresh session. Power off q35 and i440fx guests from firmware ACPI mode and from legacy mode. Finally, run the cold-boot test on a disposable NVMe disk in separate QEMU processes. It covers failed writes, damaged saves and disks RealOS must leave alone. |
+| `make smoke` | Exercise the shell, hardware probes, files and directories, including a note larger than 4 KiB, through QEMU keyboard events, screen captures and the serial log. Then read a guest clock that starts just before a leap-day midnight, restart the guest four times in two machines and check each fresh session. Power off q35 and i440fx guests from firmware ACPI mode and from legacy mode. Then run the cold-boot test on a disposable NVMe disk in separate QEMU processes. It covers failed writes, damaged saves and disks RealOS must leave alone. Finally, list the partitions of four read-only drives beside a data disk and check that none changed. |
 | `make crash-test` | Check 15 failure cases in disposable VMs, including stack overflow, double fault, a heap overrun and a failed allocation. Requires GNU addr2line, nm and readelf. |
 
 The ordinary image requests 1280×720. `RESOLUTION` changes this request
 only for the ordinary image. [scripts/qemu](scripts/qemu) accepts `ACCEL`,
-`REALOS_MACHINE`, `REALOS_RAM`, `REALOS_CPUS` and `REALOS_DISK`. The smoke test saves
+`REALOS_MACHINE`, `REALOS_RAM`, `REALOS_CPUS`, `REALOS_DISK` and `REALOS_DRIVE`. The smoke test saves
 screenshots and `serial.log` under `target/`. Check the display line for
 the actual mode. Close the guest before rebuilding its image.
 
@@ -279,8 +304,10 @@ REALOS_USB=1 REALOS_IMAGE=target/RealOS-v0.1.1-b0003.raw scripts/qemu -serial st
   paths. `src/files.rs` holds the directory tree and editable documents
   on the heap. `kernel/notepad.rs` handles the editor UI and listings.
 - `src/store.rs` defines the disk format. `src/pci.rs` and `src/nvme.rs`
-  decode PCI and NVMe structures. `kernel/disk.rs` drives the NVMe
-  controller and `kernel/storage.rs` decides where each change is kept.
+  decode PCI and NVMe structures. `src/gpt.rs` reads GUID partition
+  tables and `src/units.rs` formats sizes. `kernel/disk.rs` drives NVMe
+  controllers, read-only except for the data disk. `kernel/storage.rs`
+  decides where each change is kept and lists the other drives.
 - `kernel/main.rs` dispatches trusted built-ins. There are no user processes.
 - `kernel/video.rs` and `kernel/console.rs` draw changed text cells into a
   32-bit RGB framebuffer. The landscape, wordmark and moving stars are drawn

@@ -111,9 +111,12 @@ These references support the [planned changes](ROADMAP.md#v030-time-and-multiple
   and the [x86 TSC synchronization discussion](https://docs.kernel.org/virt/kvm/x86/timekeeping.html#tsc-synchronization).
   Counter frequency and agreement across CPUs need separate checks.
 - Intel SDM volume 2 describes CPUID leaves 15h and 16h. Linux v6.18
-  [native_calibrate_tsc](https://github.com/torvalds/linux/blob/v6.18/arch/x86/kernel/tsc.c#L625-L674)
+  [native_calibrate_tsc](https://github.com/torvalds/linux/blob/v6.18/arch/x86/kernel/tsc.c#L659-L735)
   demonstrates an Intel-specific fallback using base MHz with a valid
   ratio. Do not generalize it to every CPU.
+- QEMU 11.1.4's TCG accelerator cannot report the invariant TSC flag.
+  `-cpu max,+invtsc` warns that TCG doesn't support it. The QEMU suites
+  therefore exercise the path without the flag. The Dell reports it.
 - The [locking guide](https://docs.kernel.org/locking/locktypes.html)
   distinguishes CPU-local interrupt and preemption control from mutual
   exclusion between CPUs. RealOS defines its own [locking rules](ARCHITECTURE.md#concurrency).

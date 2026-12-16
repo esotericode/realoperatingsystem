@@ -59,18 +59,18 @@ enabled features, the chosen time source and how its frequency was
 determined. Run `uptime` for elapsed time including milliseconds. Keep
 the USB hardware report useful if clock calibration fails.
 
-1. **Separate detection from policy.** Reuse the CPUID calls in
+- **Separate detection from policy.** Reuse the CPUID calls in
    [diagnostics](../kernel/diagnostics.rs). Decode features in `src/`
    with host tests. Distinguish CPU support from enabled paging and
    control-register state. Check the [hardware baseline](ARCHITECTURE.md#hardware-baseline)
    early and name any missing requirement. Show optional features and
    fallbacks. Keep a diagnostic path before keyboard and timer interrupts.
-2. **Build the clock.** Give callers monotonic instants, durations and
+- **Build the clock.** Give callers monotonic instants, durations and
    deadlines. Isolate counter conversion and source selection in host-tested
    Rust. Test rounding, overflow, stale readings and invalid frequency
    data. Nanoseconds are the unit of the interface. Report actual clock
    resolution separately when known.
-3. **Select a time source.** Use valid CPUID 15h ratio and crystal
+- **Select a time source.** Use valid CPUID 15h ratio and crystal
    data where applicable. Treat 16h base frequency only as a qualified
    estimate. Calibrate against HPET or poll PIT channel 2 if available.
    Bound every probe independently of the timer being tested. Check
@@ -78,10 +78,11 @@ the USB hardware report useful if clock calibration fails.
    over firmware data. Record the reason for any tolerance. Cover a TSC
    without the invariant flag, unavailable reference hardware and a
    stalled reference. See [timekeeping references](REFERENCES.md#processor-startup-and-timekeeping).
-4. **Migrate users.** Replace tick-based waits in [power](../kernel/power.rs)
+- **Migrate users.** Replace tick-based waits in [power](../kernel/power.rs)
    and [NVMe](../kernel/disk.rs), then change [uptime](../kernel/main.rs)
    and [flight](../kernel/flight.rs). Keep the periodic wakeup until
-   step 2 supplies an actual deadline interrupt. Retain the independent
+   [deadline timers](#v030-time-and-multiple-cores), step 2 of v0.3,
+   supply an actual deadline interrupt. Retain the independent
    boot check for a timer interrupt that never arrives.
 
 **Evidence.** Host tests exercise valid, missing and noisy inputs and long

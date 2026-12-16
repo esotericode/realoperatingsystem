@@ -22,6 +22,9 @@ temporary implementation has a specific [reason to replace it](#what-todays-code
   small enough to understand and test each change in isolation.
 - Protect saved work across crashes and upgrades. Keep a way to recover
   even if the normal desktop, boot volume or newest kernel fails.
+- Do it right, even when that takes longer. Build foundations before the
+  features that depend on them, so code written now survives threads,
+  programs and more CPUs.
 
 The initial scope excludes BIOS boot, 32-bit CPUs, other instruction sets,
 legacy storage drivers, Linux binary compatibility and multi-user server
@@ -34,9 +37,12 @@ and eight logical processors, i8042 keyboard, I2C touchpad, NVMe drive and
 1080p display give us concrete cases. QEMU q35 with OVMF is the repeatable
 virtual reference. Keep i440fx while it usefully tests alternative paths.
 
-Support follows capabilities. Discover them and report what is present,
-what is enabled and why a fallback was selected. Avoid CPU generation
-cutoffs and machine-wide vendor tests.
+The owner's scope is Intel and AMD PCs about as new as the Dell or newer,
+with SSD storage. Design and test for those. Within that scope, support
+follows capabilities. Discover them and report what is present, what is
+enabled and why a fallback was selected. Avoid CPU generation cutoffs and
+machine-wide vendor tests. An older machine with the required features
+may work, but supporting it is not a goal.
 
 | Scope | Target and fallback |
 | --- | --- |
@@ -359,7 +365,8 @@ owner review before adoption. Record the reason when a decision changes.
 
 | Date | Status | Direction and reason |
 | --- | --- | --- |
-| 2026-12-15 | Owner | Build for modern Intel and AMD PCs. Discover features so the Dell can remain a reference without becoming a requirement. |
+| 2026-12-15 | Owner | Build for modern Intel and AMD PCs about as new as the Dell or newer, with SSDs. Discover features so the Dell can remain a reference without becoming a requirement. |
+| 2026-12-15 | Owner | Do it right, even if it takes longer. Build foundations before the features that depend on them and give temporary code a replacement condition. |
 | 2026-12-15 | Owner | Keep a modular monolithic Rust kernel with drivers inside. Preserve useful behavior while replacing temporary code incrementally. |
 | 2026-12-15 | Accepted | Native handles, explicit spawn and a Rust library first. Enable source ports without promising Linux binary compatibility. |
 | 2026-12-15 | Owner | Reading the Dell SSD is allowed. Writes and erasure need approval at the time. |

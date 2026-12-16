@@ -4,7 +4,10 @@ RealOS is a passion project with a practical goal. Build an independent,
 general-purpose Rust OS for modern PCs that the owner can enjoy using
 every day. Aim for a responsive desktop, protected applications that can
 run together, and reliable use of multiple cores. The Dell Latitude 5520
-is the first physical test machine. Keep the system useful at each step.
+is the first physical test machine. The owner wants it done right, even if
+that takes longer. Check new code against [the architecture](docs/ARCHITECTURE.md)
+so it won't be thrown away when threads, programs or more CPUs arrive.
+Keep the system useful at each step.
 
 ## Start here
 

@@ -125,6 +125,21 @@ These references cover the [boot clock](DESIGN.md#clock) and [processor startup]
 - Intel SDM volume 2 covers `RDTSC` and the serializing `CPUID` instruction.
   [AMD's discussion of dispatch serialization](https://www.amd.com/content/dam/amd/en/documents/processor-tech-docs/programmer-references/software-techniques-for-managing-speculation.pdf#page=4)
   explains why assuming a serializing `LFENCE` is insufficient.
+- Intel SDM volume 3 describes the local APIC timer's one-shot and
+  TSC-deadline modes, the divide configuration and the ordering of an
+  xAPIC LVT write before a WRMSR to IA32_TSC_DEADLINE.
+  [Linux v6.18 apic.c](https://github.com/torvalds/linux/blob/v6.18/arch/x86/kernel/apic/apic.c)
+  divides the countdown by 16 and fences after selecting TSC-deadline
+  mode in `__setup_APIC_LVTT`. `lapic_timer_shutdown` masks the timer and
+  also clears its count. `apic_validate_deadline_timer` disables the mode
+  for early microcode on some Haswell to Kaby Lake models.
+- QEMU 11.1.4's TCG accelerator warns that it does not support
+  `tsc-deadline`, so the QEMU suites use the one-shot timer. KVM provides
+  the TSC deadline with `-cpu max`, which `make smoke` uses when
+  `/dev/kvm` is available.
+- Under OVMF at 1080p, Limine 12.11.3 needs about 126 MiB of guest RAM
+  before it loads the kernel. A 128 MiB guest held b0034 but not the
+  slightly larger b0039, so the USB cases use at least 256 MiB.
 - QEMU 11.1.4's TCG accelerator cannot report the invariant TSC flag.
   `-cpu max,+invtsc` warns that TCG doesn't support it. The QEMU suites
   therefore exercise the path without the flag. The Dell reports it.
@@ -246,15 +261,15 @@ initial image offset, selectors and control registers. The
 [Writing an OS in Rust discussion of double faults](https://os.phil-opp.com/double-fault-exceptions/)
 explains why a CPU entry stack matters when the old stack is unusable.
 
-`make crash-test` uses a separate kernel labeled `-test` for twelve injected
+`make crash-test` uses a separate kernel labeled `-test` for thirteen injected
 cases. Its ELF is `target/diagnostics/x86_64-unknown-none/release/realos`.
 The tests cover two panic stages, an invalid instruction,
 a null read, a kernel stack guard, a double fault during page-fault entry,
 writes to code and descriptor memory, stack execution, an absent
-direct-map alias, the heap guard and allocation failure. The regular ELF
-has no injection switches. Five more boots use that regular kernel with a hidden TSC,
-no calibration sources, a missing keyboard controller, a missing periodic
-timer or a QEMU-injected NMI. The tests check the report, matching build,
+direct-map alias, the heap guard, allocation failure and a masked local
+timer. The regular ELF has no injection switches. Five more boots use that
+regular kernel with a hidden TSC, no calibration sources, a missing keyboard
+controller, a PIC shell without a PIT or a QEMU-injected NMI. The tests check the report, matching build,
 screen stability and applicable source addresses or linker symbols.
 
 The entry stack label comes from the address of the actual saved frame.

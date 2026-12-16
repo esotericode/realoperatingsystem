@@ -44,6 +44,7 @@ _start:
 
 irq irq0 timer_interrupt
 irq irq1 keyboard_interrupt
+irq local_timer local_timer_interrupt
 
 // Intel SDM vol. 3, Interrupt and Exception Handling. Supply a zero
 // placeholder when the CPU did not push an error code. All stubs are

@@ -369,6 +369,74 @@ def check_cpu(vm, reference):
         vm.until("TSC          not marked invariant", offset)
 
 
+def timer_irqs(vm):
+    """Local APIC and PIT timer interrupts the guest has handled."""
+    offset = len(vm.log())
+    vm.command("acpi", "Timer IRQs")
+    vm.until(" PIT\n", offset)
+    found = re.findall(r"Timer IRQs   (\d+) local APIC, (\d+) PIT\n", vm.log()[offset:])
+    return tuple(map(int, found[-1]))
+
+
+def idle_without_timer(vm, wake):
+    """Typing commands and waiting at the prompt arm no timer at all."""
+    offset = len(vm.log())
+    first = timer_irqs(vm)
+    assert f"Wake timer   {wake}" in vm.log()[offset:], vm.log()[offset:]
+    time.sleep(1.2)
+    second = timer_irqs(vm)
+    assert first == second and first[1] == 0, (first, second)
+    if os.environ.get("ACCEL", "tcg") == "tcg" and "TSC deadline" not in wake:
+        # QEMU's own view of the local timer, independent of the guest.
+        lapic = vm.do("human-monitor-command", **{"command-line": "info lapic"})
+        assert "initial_count = 0 current_count = 0" in lapic, lapic
+    return first
+
+
+def flight_without_typing(vm, name=None):
+    """Stars move with no key events, then Esc returns to a live prompt."""
+    vm.command("flight", "flight started")
+    frame = vm.pixels(name)
+    assert vm.pixels() != frame, "flight needed input to advance"
+    offset = len(vm.log())
+    vm.key("esc")
+    vm.until("flight landed", offset)
+    vm.command("echo landed", "\nlanded\n")
+
+
+def no_pit():
+    """The normal APIC shell needs no PIT once the local timer wakes it."""
+    vm = Machine(machine="q35,pit=off", log=TARGET / "no-pit.log")
+    try:
+        vm.until("ready\n", timeout=30)
+        assert "[irq] timer verified: Local APIC one-shot" in vm.log(), vm.log()
+        before = idle_without_timer(vm, "Local APIC one-shot")
+        flight_without_typing(vm, "no-pit-flight")
+        after = idle_without_timer(vm, "Local APIC one-shot")
+        print(f"APIC shell without a PIT passed, {after[0] - before[0]} local timer "
+              "interrupts in flight and none while idle", flush=True)
+    finally:
+        vm.close()
+
+
+def tsc_deadline():
+    """QEMU's TCG lacks the TSC deadline. KVM provides it when present."""
+    if not os.access("/dev/kvm", os.R_OK | os.W_OK):
+        print("TSC deadline skipped: no usable /dev/kvm", flush=True)
+        return
+    vm = Machine(log=TARGET / "tsc-deadline.log", ACCEL="kvm")
+    try:
+        vm.until("ready\n", timeout=30)
+        assert "[irq] timer verified: Local APIC TSC deadline" in vm.log(), vm.log()
+        before = idle_without_timer(vm, "Local APIC TSC deadline")
+        flight_without_typing(vm)
+        after = idle_without_timer(vm, "Local APIC TSC deadline")
+        print(f"TSC deadline under KVM passed, {after[0] - before[0]} local timer "
+              "interrupts in flight and none while idle", flush=True)
+    finally:
+        vm.close()
+
+
 def pit_clock():
     vm = Machine(machine="q35,hpet=off", log=TARGET / "pit-clock.log")
     try:
@@ -411,6 +479,9 @@ def test(vm):
     first = uptime(vm)
     time.sleep(1.1)
     elapsed(first, uptime(vm))
+    assert "[irq] timer verified: Local APIC one-shot" in vm.log()
+    idle_without_timer(vm, "Local APIC one-shot")
+    vm.command("clear")
     vm.command("help", "Show these commands")
     assert vm.pixels("help") != clean
     print("Line editing, history, error recovery, help and timer passed", flush=True)
@@ -472,6 +543,10 @@ def test(vm):
     vm.key("esc")
     vm.until("flight landed")
     assert vm.pixels()[0] == day, "landscape did not return"
+    # The frame deadline is withdrawn when the flight ends.
+    idle_without_timer(vm, "Local APIC one-shot")
+    vm.command("clear")
+    assert vm.pixels()[0] == day, "landscape did not return after clear"
     vm.command("sky off")
     assert vm.pixels("hidden")[0].startswith(bytes.fromhex("0e1021") * 640)
     vm.command("clear")
@@ -1036,6 +1111,8 @@ if __name__ == "__main__":
         machine.close()
     clock()
     pit_clock()
+    no_pit()
+    tsc_deadline()
     restart()
     for model in ("q35", "pc"):
         for legacy in (False, True):

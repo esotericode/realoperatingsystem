@@ -39,8 +39,9 @@ programs and a driver model, and which of today's choices are stopgaps.
   responses reserved. Keep bootloader memory reserved while any responses are
   still in use. The [kernel heap](#kernel-heap) takes a fixed share at boot.
 - **Interrupts.** Discover controllers and interrupt overrides from ACPI.
-  Route the PIT and keyboard through the I/O APIC to the boot CPU. Keep the
-  legacy PIC option for diagnosis on compatible hardware. Queue input, then
+  Route the keyboard through the I/O APIC to the boot CPU and wake it with
+  the local APIC timer at each deadline. Keep the legacy PIC and its
+  periodic PIT for diagnosis on compatible hardware. Queue input, then
   decode it, run commands and draw in the foreground. Sleep between events.
 - **Storage.** Keep files in RAM unless a [data disk](#data-disk) holds a
   RealOS volume. Write each change through to the disk before reporting it.
@@ -157,7 +158,7 @@ Capture a failure before restarting. Keep raw device reports local.
 In one Make invocation the ordinary and USB images share a kernel ELF.
 The USB hardware check performs discovery, sets up the page tables and
 tries [clock calibration](#clock). It draws a static report and halts
-before interrupt routing, keyboard setup or periodic timer interrupts.
+before interrupt routing, keyboard setup or timer interrupts.
 The keyboard check skips calibration entirely.
 
 Limine base revision 4 maps the ACPI tables. Check the entire span against
@@ -204,9 +205,9 @@ guard pages. A jump over an entire guard can still corrupt adjacent memory.
 The first use of the clock is a boot check. If the timer interrupt never
 arrives, the kernel still needs a way to stop waiting. Later, a program
 waiting for input should let the CPU sleep without losing track of time.
-The boot CPU now reads the time stamp counter (TSC). The 100 Hz PIT
-interrupt still wakes the CPU for `flight` and input waits. Delaying or
-missing that interrupt no longer changes the measured duration.
+The boot CPU reads the time stamp counter (TSC). A separate
+[wake timer](#wake-timer) interrupts the CPU at a deadline. Delaying or
+missing that interrupt never changes the measured duration.
 
 ### Processor and time source
 
@@ -269,8 +270,8 @@ This guard has no conversion to seconds.
 
 `flight` keeps its existing 20 ms frame interval, preserves the next
 deadline across small delays and skips accumulated frames if necessary.
-The [next step](ROADMAP.md#next-task) changes how the CPU wakes up.
-No other CPU runs yet. A missing invariant flag is visible in `cpu`.
+It [waits](#waiting) for a key or that deadline. No other CPU runs yet.
+A missing invariant flag is visible in `cpu`.
 A boot measurement cannot rule out later rate changes, suspend effects
 or cross-CPU offsets. Check these before relying on migration or resume.
 
@@ -283,29 +284,147 @@ In QEMU, bracket each `uptime` read with host monotonic timestamps around
 the Enter key and the reply. The two brackets give bounds on elapsed
 time. Allow 1 ms for truncation and, for the separate CMOS comparison,
 one second for its precision plus the observed separation of commands.
-Exercise both references. Remove the periodic timer independently to
-check the boot timeout and remove both references to check the report.
+Exercise both references. Remove the PIT from the PIC shell to check the
+boot timeout and remove both references to check the report.
 See the [hardware sources](REFERENCES.md#processor-startup-and-timekeeping).
 Physical calibration still needs a Dell test.
 
 ## Interrupt delivery
 
 The shell respects the existing local APIC mode. Use the x2APIC path
-only if the firmware already enabled it. Route only the timer
-and keyboard, with physical destination IDs below 255. Keep the PIC masked
-during APIC use. Before committing either route, an unsupported configuration
-can select the PIC if ACPI advertises it or platform discovery failed on
-this PC target. `irq=pic` explicitly selects the fallback. `irq=apic`
-turns failure to prepare APIC routing into a diagnostic. Once committed,
-require two timer ticks within two seconds of monotonic time. This catches a
-missing interrupt before the first idle halt. A timeout stops the kernel with
-a report identifying the controller. Avoid live rerouting after a failure.
+only if the firmware already enabled it. Route only the keyboard, with a
+physical destination ID below 255, and let the local APIC timer wake the
+CPU. Keep the PIC masked during APIC use. Before committing either route,
+an unsupported configuration can select the PIC if ACPI advertises it or
+platform discovery failed on this PC target. That includes a local timer
+that cannot be measured. The timer is chosen before LINT0 is masked, and
+a failure restores the spurious-vector register, so the legacy virtual
+wire still delivers PIC interrupts. `irq=pic` explicitly selects the
+fallback. `irq=apic` turns failure to prepare APIC routing into a
+diagnostic. Once committed, arm the local timer for 1 ms twice and
+require each interrupt within two seconds of monotonic time. This
+catches a missing interrupt before the first idle halt. A timeout stops
+the kernel with a report naming the controller and timer mode. Avoid
+live rerouting after a failure.
 
-The PIT requests 100 Hz to wake the CPU. IRQ1 is the only
-producer of scan codes in the shell queue. The foreground is the only
-consumer. The empty check runs with interrupts disabled, followed by
-`sti` and `hlt` together when idle to avoid missing a wakeup. Preserve
-that ordering or revisit the design when adding more CPUs or tasks.
+The APIC path never uses the PIT. Its I/O APIC pin stays masked if it
+shares the keyboard's controller, and channel 0 is left in mode 0 without
+a count, which produces no edges. A guest without a PIT boots normally.
+The PIC path still programs the PIT for 100 Hz and requires two ticks
+within two seconds. `make crash-test` boots that path without a PIT to
+keep a real failed delivery.
+
+IRQ1 is the only producer of scan codes in the shell queue. The
+foreground is the only consumer. A [wait](#waiting) checks the queue with
+interrupts disabled, followed by `sti` and `hlt` together when idle to
+avoid missing a wakeup. Preserve that ordering or revisit the design when
+adding more CPUs or tasks.
+
+Vectors 32 and 33 serve ISA IRQs 0 and 1 through either controller, 39
+the PIC's spurious IRQ 7, 0xF0 the local timer and 0xFF the local APIC's
+spurious interrupt. Any other vector produces a fatal report.
+
+## Waiting
+
+The shell, the editor, confirmations, `keytest` and `flight` all wait
+through [one loop](../src/wait.rs). A caller asks for the next scan code,
+either with no time limit or until an absolute deadline. With interrupts
+masked, the loop takes a queued byte, or reads the clock and returns at an
+expired deadline. Otherwise it arms the wake timer, reads the clock again
+and halts with `sti` and `hlt`. After every wakeup it starts over. Before
+returning it disarms any timer it armed. A wait without a deadline arms
+nothing, so no timer runs while the prompt is idle.
+
+A timer interrupt only wakes the CPU. Its handler counts and acknowledges.
+The clock decides whether the deadline has passed, and a queued key wins
+over an expired deadline. An early wakeup, a wakeup caused by another
+interrupt and a timer interrupt raised just before disarming are therefore
+harmless. The last of these arrives after the wait and runs only the
+handler. Input stays ahead of animation. `flight` handles every queued key
+before it draws a due frame.
+
+The loop is the single-CPU form of the [wait and notification
+primitive](ARCHITECTURE.md#interprocess-communication). Masked interrupts
+act as its lock, and `hlt` is how it blocks. With threads, blocking will
+hand the CPU to the scheduler and arming will add the deadline to that
+CPU's timer queue. The rule stays the same. Check readiness and register
+the wakeup under the lock, then sleep and check again.
+
+### Wake timer
+
+RealOS chooses the local timer from processor capabilities while it
+prepares APIC routing.
+
+- **TSC deadline.** If CPUID.01H:ECX[24] reports this mode, the timer
+  compares the TSC with IA32_TSC_DEADLINE. [`Counter::reading_at`](../src/clock.rs)
+  converts a deadline to the first TSC reading whose instant reaches it,
+  so the interrupt never comes early. Writing zero disarms the timer, so a
+  computed reading of zero becomes one, which is already past and fires
+  at once. After switching the LVT to this mode, an MFENCE orders the
+  xAPIC write before later MSR writes, as the SDM's TSC-deadline section
+  requires. The mode needs no calibration. Linux turns it off for some
+  Haswell to Kaby Lake processors with early microcode. Those predate
+  the supported hardware, and RealOS keeps no such list.
+- **One-shot.** Otherwise the countdown runs at the APIC bus or crystal
+  clock divided by 16, as in Linux. RealOS measures it against the
+  calibrated TSC, so the TSC remains the only time base. A first 1 ms
+  pass is discarded. In QEMU its readings were 15 to 30 µs wide while
+  the emulator translated new code. Then 10 ms trials run until the
+  latest three agree and two of them are within 1,000 ppm, for at most
+  six trials. That takes about 30 ms on a quiet machine and about 61 ms
+  at most. If the timer does not count or the trials never agree, a
+  PC-compatible machine uses the PIC instead. Each wait loads the count
+  for its remaining time at the [interval's upper bound](../src/timer.rs),
+  plus one count because the first count can end immediately. A timer
+  whose true rate lies in the interval therefore never fires early. It
+  fires late by at most the interval's relative width plus two counts.
+  QEMU's timer measured about ±20 to ±60 ppm with 16 ns counts. A wait
+  longer than the 32-bit count can hold expires early and the loop arms
+  the timer again.
+
+`acpi` names the timer and counts its interrupts. In QEMU:
+
+```
+Active IRQs  xAPIC + I/O APIC
+Wake timer   Local APIC one-shot, 62499827 Hz +/- 22 ppm
+Timer IRQs   2 local APIC, 0 PIT
+```
+
+The two interrupts come from the boot check. The count stays there while
+the prompt is idle and rises by about one per frame during `flight`.
+
+RealOS idles with `hlt` alone, which requests C1. Without ARAT
+(CPUID.06H:EAX[2]), Intel documents that the local timer may stop in
+deeper C-states, and Linux backs it up with another timer only for those
+states. Deeper idle states will need ARAT or another wake source. Each
+CPU has its own local timer, but only the boot CPU runs.
+
+### Evidence
+
+Host tests check that a deadline reading is the first to reach each
+instant across rates, bases and decades. Countdown trials must bound the
+true rate and reject a stopped counter. The window must outlive disturbed
+trials, and counts must never expire early and must saturate in the
+register. A simulated CPU with masked interrupts sends a key at every step
+of the loop, with deadlines before, at and after it. It uses exact, early
+and short one-shot timers, a TSC deadline and a periodic tick. Each key is
+returned exactly once and promptly. No wait ends before its deadline or
+halts with no wakeup coming. Each returns with its timer disarmed, and
+unrelated or stale interrupts end nothing. Removing the arm or the disarm,
+checking the deadline before the queue or returning on any wakeup each
+fail several of these tests.
+
+`make smoke` reads the timer interrupt counts while the prompt sits idle
+for over a second, before and after `flight`. QEMU's own local APIC state
+shows a zero initial count. The stars move without typing, and Esc returns
+to a live prompt. The same checks pass with the PIT removed and, under
+KVM, with the TSC deadline. QEMU 11.1.4's TCG cannot offer the TSC
+deadline, so every other guest uses the one-shot timer. `make usb-test`
+repeats the idle and flight checks with eight CPUs and flies on the PIC
+shell, whose PIT still ticks. `make crash-test` masks the local timer
+after the commit to check its report and boots the PIC shell without a
+PIT. Firmware that leaves x2APIC enabled and the Dell's timer remain
+untested.
 
 ## Latitude 5520 keyboard handoff
 
@@ -322,8 +441,9 @@ The fourth USB entry tests keyboard input by polling, without enabling
 interrupts or starting the timer. Reported scan codes isolate a working
 keyboard from later timer and IRQ failures. Esc stops this test.
 
-The shell still depends on the legacy interval timer, translated
-PS/2 keyboard input and working interrupt delivery. No secondary CPU starts.
+The APIC shell depends on translated PS/2 keyboard input, the local
+timer and working interrupt delivery. Only the PIC shell still needs the
+legacy interval timer. No secondary CPU starts.
 QEMU has exercised xAPIC and the PIC. The path for firmware that left
 x2APIC enabled still needs a test.
 

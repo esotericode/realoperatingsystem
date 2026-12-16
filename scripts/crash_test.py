@@ -21,19 +21,27 @@ CASES = {
     "invalid": ("Invalid instruction    /    vector 6", "could not execute"),
     "early": ("Rust kernel panic", "Console has not started yet", "kernel/crash.rs"),
     "panic": ("Rust kernel panic", "Diagnostic test panic", "kernel/crash.rs"),
+    # The local timer is masked after the commit, so its interrupt never comes.
+    "silent-timer": ("Rust kernel panic", "No timer interrupt via xAPIC + I/O APIC one-shot",
+                     "kernel/hardware.rs"),
 }
+STAGES = {"early": "Console setup", "silent-timer": "Timer setup"}
+
+
+def with_cmdline(source, image, cmdline, elf=None):
+    """Copy an image, set the kernel command line and optionally the ELF."""
+    config = ROOT / "limine.conf"
+    shutil.copyfile(source, image)
+    config.write_text((TARGET / "limine.conf").read_text() + f"    cmdline: {cmdline}\n")
+    for src, dest in (((elf, "realos.elf"),) if elf else ()) + ((config, "limine.conf"),):
+        subprocess.run(["mcopy", "-o", "-i", image, src, f"::/{dest}"], check=True)
 
 
 def test(case, expected):
     image = ROOT / f"{case}.img"
-    config = ROOT / "limine.conf"
-    shutil.copyfile(TARGET / "realos.img", image)
-    config.write_text((TARGET / "limine.conf").read_text() + f"    cmdline: {case}\n")
-    for src, dest in ((ELF, "realos.elf"), (config, "limine.conf")):
-        subprocess.run(["mcopy", "-o", "-i", image, src, f"::/{dest}"], check=True)
-
+    with_cmdline(TARGET / "realos.img", image, case, ELF)
     try:
-        stage = "Console setup" if case == "early" else "Interactive shell"
+        stage = STAGES.get(case, "Interactive shell")
         check_report(case, image, ELF, "q35", stage, expected)
     finally:
         image.unlink(missing_ok=True)
@@ -89,7 +97,14 @@ if __name__ == "__main__":
                  "Clock calibration", ("No usable TSC calibration", "before the clock"))
     check_report("no-keyboard", TARGET / "realos.img", normal, "q35,i8042=off",
                  "i8042 keyboard setup", ("i8042 status port unavailable (0xff)",))
-    check_report("no-timer", TARGET / "realos.img", normal, "q35,pit=off",
-                 "Timer setup", ("No timer ticks via",))
+    # The APIC shell no longer needs the PIT. The PIC diagnostic path still
+    # does, which keeps a real failed timer delivery.
+    pic = ROOT / "pic.img"
+    with_cmdline(TARGET / "realos.img", pic, "irq=pic")
+    try:
+        check_report("no-timer", pic, normal, "q35,pit=off",
+                     "Timer setup", ("No timer ticks via 8259 PIC",))
+    finally:
+        pic.unlink(missing_ok=True)
     check_report("nmi", TARGET / "realos.img", normal, "q35",
                  "Interactive shell", ("Non-maskable interrupt", "NMI (IST 3)"))

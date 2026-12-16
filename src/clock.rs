@@ -108,6 +108,20 @@ impl Counter {
     pub const fn instant(&self, raw: u64) -> Instant {
         Instant(self.rate.nanos(raw.saturating_sub(self.base)))
     }
+
+    /// The first reading at or after the base whose instant is at least
+    /// `deadline`, for a timer that compares raw counts, such as the TSC
+    /// deadline. `u64::MAX` means the counter never gets there.
+    pub fn reading_at(&self, deadline: Instant) -> u64 {
+        // instant() is floor(c × 10^9 / hz) for c counts past the base,
+        // so the first c that reaches n nanoseconds is ceil(n × hz / 10^9).
+        // n × hz < 2^64 × 2^34, well inside u128.
+        let counts = (u128::from(deadline.0) * u128::from(self.rate.0)).div_ceil(NANOS as u128);
+        u64::try_from(counts)
+            .ok()
+            .and_then(|c| self.base.checked_add(c))
+            .unwrap_or(u64::MAX)
+    }
 }
 
 /// The latest instant handed out. A reading behind it, from a stale or
@@ -189,6 +203,20 @@ pub struct Interval {
 }
 
 impl Interval {
+    /// The rates from `low` to `high` hertz, such as a stored measurement.
+    pub const fn new(low: u64, high: u64) -> Option<Interval> {
+        if low <= high {
+            Some(Interval { low, high })
+        } else {
+            None
+        }
+    }
+    pub const fn low(self) -> u64 {
+        self.low
+    }
+    pub const fn high(self) -> u64 {
+        self.high
+    }
     pub const fn contains(self, hz: u64) -> bool {
         self.low <= hz && hz <= self.high
     }
@@ -341,16 +369,25 @@ fn combine(trials: impl IntoIterator<Item = Trial>) -> Result<Interval, &'static
 
 /// Require repeatable precision as well as agreement. One delayed sample
 /// may be wider, but a single precise trial cannot validate itself.
-pub fn measure(trials: [Trial; 3]) -> Result<Interval, &'static str> {
+pub fn agreed(
+    trials: [Trial; 3],
+    precise: impl Fn(Interval) -> bool,
+) -> Result<Interval, &'static str> {
     let bounds = combine(trials)?;
     let precise = trials
         .into_iter()
         .filter_map(Trial::interval)
-        .filter(|i| i.rate().is_ok())
+        .filter(|&i| precise(i))
         .count();
     if precise < 2 {
         return Err("insufficient repeatable measurements");
     }
+    Ok(bounds)
+}
+
+/// The TSC rates three trials allow, if plausible and precise enough.
+pub fn measure(trials: [Trial; 3]) -> Result<Interval, &'static str> {
+    let bounds = agreed(trials, |i| i.rate().is_ok())?;
     bounds.rate()?;
     Ok(bounds)
 }
@@ -478,6 +515,53 @@ mod tests {
             Instant::from_nanos(1_500_000_000).elapsed(),
             Duration::from_millis(1500)
         );
+    }
+
+    #[test]
+    fn deadline_readings_are_the_first_to_reach_the_instant() {
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for hz in [MIN_HZ, 1_000_000_000, 2_687_952_705, 3_193_999_123, MAX_HZ] {
+            let rate = Rate::new(hz).unwrap();
+            for base in [0, 1, 123_456_789_012, u64::MAX / 2] {
+                let c = Counter { base, rate };
+                let check = |n: u64| {
+                    let deadline = Instant::from_nanos(n);
+                    let raw = c.reading_at(deadline);
+                    if raw == u64::MAX {
+                        // The last reading, or a deadline past the range.
+                        assert!(c.instant(u64::MAX - 1) < deadline, "{hz} {base} {n}");
+                        return;
+                    }
+                    assert!(raw >= base);
+                    assert!(c.instant(raw) >= deadline, "{hz} {base} {n} late");
+                    if raw > base {
+                        assert!(c.instant(raw - 1) < deadline, "{hz} {base} {n} early");
+                    }
+                };
+                for n in [0, 1, 2, 999_999_999, NANOS, 10 * YEAR * NANOS, u64::MAX] {
+                    check(n);
+                }
+                for _ in 0..5_000 {
+                    check(next() % (20 * YEAR * NANOS));
+                }
+            }
+        }
+        // Zero is the base itself.
+        let c = Counter {
+            base: 77,
+            rate: Rate::new(MIN_HZ).unwrap(),
+        };
+        assert_eq!(c.reading_at(Instant::default()), 77);
+        // 1 ns at 100 MHz needs a whole count of 10 ns.
+        assert_eq!(c.reading_at(Instant::from_nanos(1)), 78);
+        assert_eq!(c.reading_at(Instant::from_nanos(10)), 78);
+        assert_eq!(c.reading_at(Instant::from_nanos(11)), 79);
     }
 
     #[test]

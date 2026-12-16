@@ -6,6 +6,7 @@ use core::{
     sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering::*},
     time::Duration,
 };
+use realos::clock::Instant;
 
 global_asm!(include_str!("irq.S"));
 
@@ -60,9 +61,12 @@ pub fn halt() -> ! {
     }
 }
 
-// The PIT's periodic interrupt wakes the idle CPU until deadline timers
-// replace it (roadmap v0.3, step 2). Time comes from crate::clock.
+// On the APIC path the local timer wakes the CPU at each deadline and
+// the PIT stays stopped. The PIC diagnostic path keeps the PIT's periodic
+// interrupt. Either interrupt only wakes the CPU. Time comes from
+// crate::clock and the wait decides what a wakeup means.
 static TICKS: AtomicU64 = AtomicU64::new(0);
+static LOCAL_TICKS: AtomicU64 = AtomicU64::new(0);
 const TICK_HZ: u64 = 100;
 
 #[unsafe(no_mangle)]
@@ -70,6 +74,28 @@ extern "C" fn timer_interrupt() {
     TICKS.fetch_add(1, Relaxed);
     if !crate::apic::acknowledge() {
         out(0x20, 0x20);
+    }
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn local_timer_interrupt() {
+    LOCAL_TICKS.fetch_add(1, Relaxed);
+    crate::apic::acknowledge();
+}
+
+/// Timer interrupts handled since boot: local APIC, then PIT.
+pub fn timer_interrupts() -> (u64, u64) {
+    (LOCAL_TICKS.load(Relaxed), TICKS.load(Relaxed))
+}
+
+/// What wakes the CPU, for the reports.
+pub struct WakeSource;
+impl fmt::Display for WakeSource {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        match crate::apic::wake() {
+            Some(wake) => write!(f, "{wake}"),
+            None => write!(f, "PIT every {} ms", 1000 / TICK_HZ),
+        }
     }
 }
 
@@ -104,20 +130,51 @@ extern "C" fn keyboard_interrupt() {
     }
 }
 
-pub fn next() -> Option<u8> {
-    // On one CPU, disabling interrupts covers the empty check. STI delays
-    // interrupt delivery until after HLT, closing the lost-wakeup window.
-    unsafe { asm!("cli", options(nostack)) }
-    let tail = TAIL.load(Relaxed);
-    if tail == HEAD.load(Acquire) {
-        unsafe { asm!("sti", "hlt", options(nostack)) }
-        None
-    } else {
+/// The primitives of realos::wait on the boot CPU. On one CPU, masking
+/// interrupts covers the queue check and the decision to halt.
+struct BootCpu;
+impl realos::wait::Idle for BootCpu {
+    type Event = u8;
+    fn take(&mut self) -> Option<u8> {
+        let tail = TAIL.load(Relaxed);
+        if tail == HEAD.load(Acquire) {
+            return None;
+        }
         let value = QUEUE[tail as usize].load(Relaxed);
         TAIL.store(tail.wrapping_add(1), Release);
-        unsafe { asm!("sti", options(nostack)) }
         Some(value)
     }
+    fn now(&mut self) -> Instant {
+        crate::clock::now()
+    }
+    fn arm(&mut self, deadline: Instant, now: Instant) {
+        crate::apic::arm(deadline, now);
+    }
+    fn disarm(&mut self) {
+        crate::apic::disarm();
+    }
+    fn halt(&mut self) {
+        // STI delays interrupt delivery until after HLT, closing the
+        // lost-wakeup window. The handler runs, then CLI masks again.
+        // SAFETY: ring 0. Only the timer and keyboard are unmasked.
+        unsafe { asm!("sti", "hlt", "cli", options(nostack)) }
+    }
+}
+
+/// The next scan code, or None once the clock reaches `until`. Sleeps
+/// between interrupts. Without a deadline no timer is armed. Call with
+/// interrupts enabled, which is how the shell always runs.
+pub fn byte(until: Option<Instant>) -> Option<u8> {
+    let flags: u64;
+    // SAFETY: reads RFLAGS, then masks interrupts on this CPU only. Like
+    // the STI below, this is a compiler barrier for the queue accesses.
+    unsafe { asm!("pushfq", "pop {}", "cli", out(reg) flags) }
+    assert!(flags & (1 << 9) != 0, "wait with interrupts masked");
+    let result = realos::wait::next(&mut BootCpu, until);
+    // SAFETY: restores the state found on entry. A timer interrupt raised
+    // before disarm arrives here and only wakes the CPU.
+    unsafe { asm!("sti", options(nostack)) }
+    result
 }
 
 // CMOS RAM index and data ports. Index bit 7 masks NMI on PCs and the
@@ -208,7 +265,7 @@ pub fn pit_countdown(
 /// Sleep until the next decoded key press.
 pub fn key(kb: &mut realos::Keyboard) -> realos::Key {
     loop {
-        if let Some(key) = next().and_then(|b| kb.decode(b)) {
+        if let Some(key) = byte(None).and_then(|b| kb.decode(b)) {
             return key;
         }
     }
@@ -291,22 +348,50 @@ pub fn init(machine: &crate::platform::Discovery, memory: &mut crate::memory::Me
 
     init_keyboard(machine, true);
     boot::enter(Stage::Timer);
-    let reload = (1_193_182 / TICK_HZ) as u16;
-    out(0x43, 0x34);
-    out(0x40, reload as u8);
-    out(0x40, (reload >> 8) as u8);
-    match route {
-        Ok(pins) => pins.enable(),
-        Err(_) => out(0x21, 0xfc),
-    }
-    // IDT is installed and only the timer and keyboard are unmasked.
-    unsafe { asm!("sti", options(nostack)) }
     // Avoid entering a permanent HLT wait with a dead timer route. The
     // TSC clock is independent of the interrupt being tested.
-    assert!(
-        wait(Duration::from_secs(2), || TICKS.load(Relaxed) >= 2),
-        "No timer ticks via {}",
-        crate::apic::name()
-    );
-    let _ = writeln!(Serial, "[irq] timer verified");
+    match route {
+        Ok(routing) => {
+            // Channel 0, mode 0, without a count: no further edges.
+            out(0x43, 0x30);
+            let wake = routing.wake;
+            routing.enable();
+            #[cfg(feature = "fault-tests")]
+            if boot::option("silent-timer") {
+                crate::apic::silence();
+            }
+            // IDT is installed and only the local timer and keyboard are
+            // unmasked. Arm twice to check that the timer rearms.
+            unsafe { asm!("sti", options(nostack)) }
+            for _ in 0..2 {
+                let before = LOCAL_TICKS.load(Relaxed);
+                let now = crate::clock::now();
+                crate::apic::arm(now + Duration::from_millis(1), now);
+                let fired = || LOCAL_TICKS.load(Relaxed) > before;
+                assert!(
+                    wait(Duration::from_secs(2), fired),
+                    "No timer interrupt via {} {}",
+                    crate::apic::name(),
+                    wake.mode()
+                );
+            }
+            crate::apic::disarm();
+            let _ = writeln!(Serial, "[irq] timer verified: {wake}");
+        }
+        Err(_) => {
+            let reload = (1_193_182 / TICK_HZ) as u16;
+            out(0x43, 0x34);
+            out(0x40, reload as u8);
+            out(0x40, (reload >> 8) as u8);
+            out(0x21, 0xfc);
+            // IDT is installed and only the timer and keyboard are unmasked.
+            unsafe { asm!("sti", options(nostack)) }
+            assert!(
+                wait(Duration::from_secs(2), || TICKS.load(Relaxed) >= 2),
+                "No timer ticks via {}",
+                crate::apic::name()
+            );
+            let _ = writeln!(Serial, "[irq] timer verified: {}", WakeSource);
+        }
+    }
 }

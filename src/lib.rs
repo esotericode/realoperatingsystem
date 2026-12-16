@@ -23,7 +23,9 @@ pub mod rtc;
 #[cfg(test)]
 mod scarce;
 pub mod store;
+pub mod timer;
 pub mod units;
+pub mod wait;
 
 pub use editor::{Editor, LIMIT as LINE_LIMIT, Line};
 pub use keyboard::{Key, Keyboard};

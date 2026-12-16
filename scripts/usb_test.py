@@ -3,7 +3,7 @@ import re
 import subprocess
 import time
 
-from smoke import Machine, TARGET, frame_use, protections
+from smoke import Machine, TARGET, flight_without_typing, frame_use, idle_without_timer, protections
 from usb_image import OUTPUT
 
 MINT = bytes.fromhex("72edcf")
@@ -73,6 +73,14 @@ def shell(vm, legacy):
     vm.command("uptime", "Uptime:")
     vm.pixels("usb-pic" if legacy else "usb-apic")
     vm.command("echo awake", "\nawake\n")
+    if legacy:
+        vm.command("acpi", "Wake timer   PIT every 10 ms")
+    else:
+        idle_without_timer(vm, "Local APIC one-shot")
+    vm.command("clear")
+    flight_without_typing(vm, "usb-pic-flight" if legacy else "usb-apic-flight")
+    if not legacy:
+        idle_without_timer(vm, "Local APIC one-shot")
     print(f"{'PIC' if legacy else 'APIC'} shell passed with {managed} managed frames", flush=True)
 
 
@@ -118,6 +126,7 @@ if __name__ == "__main__":
     assert OUTPUT.resolve().with_suffix(".elf").read_bytes() == (TARGET / "x86_64-unknown-none/release/realos").read_bytes()
     test("probe", 8, "1G")
     test("apic", 8, "1G")
-    test("pic", 1, "128M")
+    # Not 128M: OVMF and Limine need about 126 MiB before the kernel loads.
+    test("pic", 1, "256M")
     test("keyboard", 1, "256M")
     test("missing", 1, "256M")

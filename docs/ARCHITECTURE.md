@@ -339,7 +339,8 @@ and matching symbols as the workspace expands to include applications.
 | Today | Keep or change | When |
 | --- | --- | --- |
 | UEFI, Limine and one kernel ELF | Keep. Plan processor handoff and retain boot module data safely. | v0.3 and v0.5 |
-| TSC clock and periodic PIT wakeups | Keep monotonic deadlines. Replace periodic wakeups with local timers. Validate TSC agreement before CPU migration. | v0.3 |
+| TSC clock and local APIC deadline wakeups | Keep. Give each CPU its own timer and validate TSC agreement before CPU migration. The periodic PIT remains only on the PIC diagnostic path. | v0.3 |
+| Single-CPU wait that masks interrupts and halts | Keep its rule: register the wakeup under the lock, then sleep and check again. Blocking becomes a scheduler call, and arming adds to a per-CPU timer queue. | v0.4 |
 | Single-CPU descriptors, heap, frame allocation and crash path | Keep tested logic. Protect shared state and add per-CPU stacks and reporting. | Before simultaneous CPU access in v0.3 |
 | Kernel page tables and guards | Keep. Add shared mapping rules, invalidation and process address spaces. | v0.3 through v0.5 |
 | APIC routes, PIC fallback and keyboard queue | Keep diagnostics. Add safe wakeups and device-independent events. | v0.4 through v0.6 |

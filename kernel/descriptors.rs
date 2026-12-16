@@ -14,6 +14,7 @@ struct Descriptor {
 unsafe extern "C" {
     fn irq0();
     fn irq1();
+    fn local_timer();
     fn fault();
     static exception_stubs: [unsafe extern "C" fn(); 32];
     fn spurious();
@@ -154,6 +155,7 @@ pub unsafe fn install() {
         IDT[32] = gate(irq0, 0);
         IDT[33] = gate(irq1, 0);
         IDT[39] = gate(spurious, 0);
+        IDT[crate::apic::TIMER_VECTOR as usize] = gate(local_timer, 0);
         IDT[255] = gate(spurious, 0);
         asm!(
             "lgdt [{gdt}]", "push 0x28", "lea rax, [rip + 2f]", "push rax", "retfq",

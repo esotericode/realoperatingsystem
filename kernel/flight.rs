@@ -7,7 +7,7 @@ use crate::{
 use core::time::Duration;
 use realos::{Key, Keyboard};
 
-// 50 frames a second. The periodic timer interrupt wakes the loop.
+// 50 frames a second. The wait sleeps until a key or the next frame.
 const FRAME: Duration = Duration::from_millis(20);
 
 #[derive(Clone, Copy, Default)]
@@ -57,21 +57,21 @@ pub fn fly(v: &mut Video, kb: &mut Keyboard) {
     let mut frame = clock::after(FRAME);
     let mut first = true;
     loop {
-        if let Some(key) = hardware::next().and_then(|b| kb.decode(b)) {
-            match key {
-                Key::Cancel | Key::Enter => return,
-                Key::Left => cx = (cx - w / 20).max(w / 8),
-                Key::Right => cx = (cx + w / 20).min(7 * w / 8),
-                Key::Up => cy = (cy - h / 20).max(h / 8),
-                Key::Down => cy = (cy + h / 20).min(7 * h / 8),
-                Key::Text(b' ') => speed = if speed == 4 { 12 } else { 4 },
+        // Input comes first. A queued key returns even after the frame
+        // is due, and the frame follows once the queue is empty.
+        if let Some(byte) = hardware::byte(Some(frame)) {
+            match kb.decode(byte) {
+                Some(Key::Cancel | Key::Enter) => return,
+                Some(Key::Left) => cx = (cx - w / 20).max(w / 8),
+                Some(Key::Right) => cx = (cx + w / 20).min(7 * w / 8),
+                Some(Key::Up) => cy = (cy - h / 20).max(h / 8),
+                Some(Key::Down) => cy = (cy + h / 20).min(7 * h / 8),
+                Some(Key::Text(b' ')) => speed = if speed == 4 { 12 } else { 4 },
                 _ => {}
             }
-        }
-        let now = clock::now();
-        if now < frame {
             continue;
         }
+        let now = clock::now();
         // Keep the cadence when a wakeup is slightly late. After a
         // missed frame, skip the backlog instead of repainting in a burst.
         frame = frame + FRAME;

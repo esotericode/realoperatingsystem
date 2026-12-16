@@ -56,12 +56,20 @@ pub fn start() {
     BASE.store(tsc(), Relaxed);
 }
 
-fn read() -> Option<Instant> {
-    let rate = Rate::new(HZ.load(Acquire))?;
-    let counter = Counter {
+/// The calibrated TSC rate, once published.
+pub fn rate() -> Option<Rate> {
+    Rate::new(HZ.load(Acquire))
+}
+
+fn counter() -> Option<Counter> {
+    Some(Counter {
+        rate: rate()?,
         base: BASE.load(Relaxed),
-        rate,
-    };
+    })
+}
+
+fn read() -> Option<Instant> {
+    let counter = counter()?;
     // SAFETY: a rate is only published after the TSC check. The atomic
     // maximum rejects stale observations. No device I/O is timed here.
     let raw = unsafe { core::arch::x86_64::_rdtsc() };
@@ -81,6 +89,11 @@ pub fn now() -> Instant {
 /// The instant `d` from now.
 pub fn after(d: Duration) -> Instant {
     now() + d
+}
+
+/// The first TSC reading at or after `deadline`, for the TSC deadline.
+pub fn reading_at(deadline: Instant) -> u64 {
+    counter().expect("clock unavailable").reading_at(deadline)
 }
 
 /// How the clock's rate was chosen, for the reports.
@@ -152,7 +165,7 @@ pub fn calibrate(cpu: &Processor, machine: &Discovery, memory: &mut Memory) -> C
 
 /// The narrowest of three bracketed readings. An SMI or a slow bus
 /// widens a bracket and the interval derived from it, never the result.
-fn sample(read: impl Fn() -> u64) -> Sample {
+pub fn sample(read: impl Fn() -> u64) -> Sample {
     let take = || {
         let before = tsc();
         let value = read();

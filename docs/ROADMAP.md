@@ -1,15 +1,17 @@
 # RealOS roadmap
 
-**Next task — [Wake the CPU on a key or a deadline](#next-task).**
+**Next task — [Make sharing safe](#next-task).**
 The first major demonstration is three independent
 programs sharing the machine. We should be able to type in the editor,
 see stars move and stop a calculation without losing the draft.
 
 ## Where RealOS stands
 
-**v0.3 step 1 works in QEMU.** The [boot clock](DESIGN.md#clock) supplies
-elapsed time for `uptime`, animation and driver deadlines. `cpu` explains
-the selected rate. The PIT still wakes the CPU periodically.
+**v0.3 steps 1 and 2 work in QEMU.** The [boot clock](DESIGN.md#clock)
+supplies elapsed time for `uptime`, animation and driver deadlines. `cpu`
+explains the selected rate. The local APIC timer [wakes the CPU](DESIGN.md#waiting)
+only for a deadline, so an idle prompt arms no timer. `acpi` names the
+timer and counts its interrupts.
 
 RealOS boots through UEFI and Limine. The shell,
 editor and drivers run on a single CPU in the kernel. QEMU can save a
@@ -52,42 +54,45 @@ start as soon as the relevant driver interfaces exist.
 
 ## Next task
 
-**Step 2. Wake the CPU on a key or a deadline.** The clock can tell
-[`flight`](../kernel/flight.rs) when a frame is due. The current
-[`hardware::next`](../kernel/hardware.rs) still relies on periodic PIT
-interrupts to wake up. Remove that dependency on the normal APIC path.
+**Step 3. Make sharing safe.** Today one CPU and masked interrupts
+protect all kernel state implicitly. Before a second CPU or a preemptible
+thread can touch a resource, give it an explicit owner or a lock with a
+recorded order. Follow the [concurrency rules](ARCHITECTURE.md#concurrency).
 
-- Start in [local APIC setup](../kernel/apic.rs), [interrupt entry](../kernel/irq.S)
-  and the [boot CPU clock](../kernel/clock.rs). Give the local timer a
-  vector and an acknowledgment path. Prefer TSC deadline when supported
-  and suitable, with a calibrated one-shot alternative. Prove the
-  one-shot path in QEMU. Bound the boot delivery check with the clock.
-- Let a caller request a key alone or a key until an absolute deadline.
-  With interrupts masked, check the queue and time, arm the timer,
-  recheck and use the existing `sti` and `hlt` sequence. Handle an
-  already expired deadline, an unrelated wake and a pending interrupt
-  after cancellation. Keep drawing and input decoding in the foreground.
-- Migrate `flight` and the idle shell. Keep the explicit PIC path,
-  the USB report without a keyboard or reference timers and the
-  polled keyboard check. Update the no-PIT crash case when that guest
-  can legitimately wake via the APIC. Preserve a real failed-delivery test.
+- List the shared state and who touches it. Start with the [heap's
+  reentry flag](../kernel/heap.rs), the frame pool and page tables in
+  [memory](../kernel/memory.rs), the [keyboard queue and wait](../kernel/hardware.rs),
+  the CMOS index and data ports, the [PCI configuration ports](../kernel/disk.rs),
+  serial output, the framebuffer, the descriptor tables and the
+  [crash reporter](../kernel/crash.rs) with its stacks. Note which
+  interrupt handlers reach each one and whether it needs a lock,
+  per-CPU copies or a single owning thread. Record the answer beside the
+  code and in the design notes.
+- Prefer an owner where one is natural, such as the console owning the
+  display. Where a lock is needed, use a short spinlock. If an interrupt
+  on the same CPU can take it, save and disable local interrupts first
+  and restore the previous state afterward. Write down the lock order.
+- Elect one crash reporter. Ask other CPUs to stop and bound the wait for
+  them, so a second failure cannot interleave its report. Keep the
+  reporter free of normal locks and the allocator.
+- Keep the [wait loop's](../src/wait.rs) rule. Check readiness and
+  register the wakeup under the lock, then sleep and check again. Decide
+  what replaces masked interrupts once another CPU can produce events.
+  Keep IRQ work bounded.
 
-**Evidence.** Check deadline conversion, cancellation and wakeup races on
-the host. Boot a normal APIC shell with the periodic PIT disabled. Check
-that idle input waits leave no periodic timer armed, stars still move
-without typing and Esc returns to a responsive prompt. Exercise the
-legacy PIC separately. Run the [full suites](../AGENTS.md#verify-the-change).
-Keep the [single-CPU reference build](#single-cpu-clock) for comparison.
+**Evidence.** Model these on the host: simultaneous allocations, lock
+contention, an interrupt on the same CPU taking a held lock, a producer
+racing a sleeping consumer and a reporter that never gets an
+acknowledgment. Run the [full suites](../AGENTS.md#verify-the-change) to
+show that the single-CPU behavior is unchanged. Step 4 repeats the
+multi-CPU cases on real CPUs.
 
 ## v0.3.0 Time and multiple cores
 
 1. **Clock.** [Done in QEMU](#single-cpu-clock). Check the Dell's selected
    rate and source during the [next hardware session](#pending-hardware-session).
-2. **Deadline timers.** Use a local APIC deadline or one-shot interrupt.
-   Allow a wait for either a key or a deadline. Today `flight` calls
-   `hardware::next`, which can halt until an interrupt. Test that stars
-   still move with no typing, Esc interrupts the wait and the idle shell
-   needs no periodic wakeup. Keep a deliberate diagnostic path for PIC.
+2. **Deadline timers.** [Done in QEMU](#deadline-timers). Check the Dell's
+   wake timer during the [next hardware session](#pending-hardware-session).
 3. **Make sharing safe.** Apply the [concurrency rules](ARCHITECTURE.md#concurrency)
    before sharing a resource. Review the [heap reentry check](../kernel/heap.rs),
    frame and page-table ownership, [keyboard queue](../kernel/hardware.rs),
@@ -278,7 +283,7 @@ The following approach is provisional.
 
 ## Pending hardware session
 
-Use `v0.2.1-b0034`, displayed kernel ID `8cfe7815194f73eb`. The latest
+Use `v0.2.1-b0040`, displayed kernel ID `2aa4cbbbaee45618`. The latest
 confirmed Dell test remains b0023. Physical NVMe access remains deferred.
 Files on the Dell still last for one boot.
 
@@ -286,8 +291,15 @@ Files on the Dell still last for one boot.
    `Monotonic` and `Power off` lines. The report stops by design.
 2. Restart, select **RealOS shell** and run `cpu`. Capture the clock,
    TSC rate, sampling and fallback lines. Run `uptime` twice several
-   seconds apart. Try `flight` without typing and press Esc to return.
-3. Optional checks from v0.2.0 are still useful. Run `edit test.txt`,
+   seconds apart.
+3. Run `acpi` and capture the `Wake timer` and `Timer IRQs` lines. The
+   Dell's processor should offer the TSC deadline. Wait about ten seconds
+   without typing and run `acpi` again. The local APIC count should not
+   change. Try `flight` without typing, then press Esc and type a command
+   to check that the prompt responds.
+4. Optionally restart into **RealOS shell (legacy PIC)** and try `flight`
+   there. Its `Wake timer` line should say the PIT ticks every 10 ms.
+5. Optional checks from v0.2.0 are still useful. Run `edit test.txt`,
    type a line and press Esc twice. Check for `Discarded. test.txt was
    not created.` When done, try `shutdown` and confirm with Y.
 
@@ -327,6 +339,24 @@ Done in QEMU after v0.2.0. The NVMe driver has a
 submission, and `disk` lists GPT partitions at 512 and 4,096 bytes per
 sector. `make smoke` checks four drives byte for byte. The
 [first physical read](#v070-storage) brings the same listing to the Dell's SSD.
+
+### Deadline timers
+
+`v0.2.1-b0040` wakes the CPU with the local APIC timer instead of the
+periodic PIT. Waits check the keyboard queue and the clock with interrupts
+masked, arm the timer and halt. A wait for a key alone arms nothing. The
+TSC deadline is preferred. The one-shot countdown, measured against the
+TSC, is the fallback and the QEMU default. The PIC shell keeps the PIT.
+See [waiting](DESIGN.md#waiting) for the rules and evidence.
+
+Build b0040 passed 138 regular host tests, formatting, Clippy, smoke,
+18 crash cases and all USB entries. Each guest counted no timer
+interrupts while the prompt sat idle and 14 or 15 during a short `flight`
+check without typing. That held with eight CPUs, without a PIT and with
+the TSC deadline under KVM. The ACPI and partition table replays were not
+rerun because neither changed. The first full run, b0039, stopped when
+Limine ran out of memory in a 128 MiB guest. See the [QEMU
+notes](REFERENCES.md#processor-startup-and-timekeeping).
 
 ### Single-CPU clock
 

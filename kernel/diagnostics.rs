@@ -103,7 +103,7 @@ pub fn keytest(c: &mut Console, kb: &mut Keyboard) {
         Ink::Heading,
         "Keyboard test    /    Esc returns to the shell\n",
     );
-    show_keys(c, kb, hardware::next);
+    show_keys(c, kb, || hardware::byte(None));
 }
 
 /// Run before interrupt routing. This still works if the PIT or IRQ1 fails.

@@ -98,10 +98,7 @@ pub extern "C" fn kmain() -> ! {
     crash::exercise();
     let _ = writeln!(Serial, "ready");
     loop {
-        let Some(key) = hardware::next().and_then(|b| keyboard.decode(b)) else {
-            continue;
-        };
-        match key {
+        match hardware::key(&mut keyboard) {
             Key::Enter => {
                 screen.edit(&editor, true);
                 if let Some(line) = editor.submit() {
@@ -119,7 +116,7 @@ pub extern "C" fn kmain() -> ! {
                 }
             }
             Key::Clear => screen.clear(),
-            _ => editor.edit(key),
+            key => editor.edit(key),
         }
         screen.edit(&editor, false);
     }
@@ -230,6 +227,9 @@ fn command(
             platform::describe(c, machine);
             c.text(Ink::Prompt, "Keyboard     Scanning acknowledged\n");
             let _ = writeln!(c, "Active IRQs  {}", apic::name());
+            let _ = writeln!(c, "Wake timer   {}", hardware::WakeSource);
+            let (local, pit) = hardware::timer_interrupts();
+            let _ = writeln!(c, "Timer IRQs   {local} local APIC, {pit} PIT");
         }
         "cpu" => processor::report(c, time),
         "memory" => diagnostics::memory(c, memory),

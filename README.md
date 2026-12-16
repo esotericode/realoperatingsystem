@@ -14,10 +14,13 @@ and the owner reported that `shutdown` powered it off. The earlier b0022
 test confirmed responsive typing, comfortable text, file edits, directories
 and `reboot`. See the [hardware record](docs/DESIGN.md#hardware-record).
 
-**New in `v0.2.1-b0034`.** Try `cpu` to see which features the kernel
-has enabled and how it determined the time stamp counter rate. `uptime` now
-shows milliseconds. Both run in QEMU. The [next Dell test](docs/ROADMAP.md#pending-hardware-session)
-will show which clock source the laptop selects.
+**New in `v0.2.1-b0040`.** The CPU now sleeps until a key or the next
+deadline instead of waking 100 times a second. `acpi` names the timer
+that wakes it and counts its interrupts, which stay still while the
+prompt is idle. `flight` still animates without typing. Since b0034,
+`cpu` shows which features the kernel has enabled and how it determined
+the time stamp counter rate. These run in QEMU. The [next Dell test](docs/ROADMAP.md#pending-hardware-session)
+will show which clock source and wake timer the laptop selects.
 
 On the Dell, the shell, editor and files run entirely in RAM. **Files last
 for one boot.** In QEMU, `make disk-run` adds a virtual NVMe data disk, and
@@ -27,7 +30,7 @@ on the kernel heap and live in directories. `make drive-run` shows RealOS
 reading a virtual drive's partition table without writing to it.
 
 **Where we're going.** The [roadmap](docs/ROADMAP.md) continues with
-deadline timers, safe use of multiple cores and scheduling. The first
+safe use of multiple cores and scheduling. The first
 [protected programs](docs/ARCHITECTURE.md#programs-and-the-system-interface)
 will load from memory so we can try them before choosing a filesystem.
 An early test will run the editor, a calculation and a moving star field
@@ -77,7 +80,7 @@ type `format` and press Y to prepare the empty disk. See
 | `flight` | Fly through a star field and return to the same console. |
 | `about` | Inspect the display mode, usable memory at handoff and keyboard queue overflow count. |
 | `cpu` | Compare supported and enabled features. See the time source, rate and calibration details. |
-| `acpi` | See the CPU count, interrupt controllers, firmware routes and active controller. |
+| `acpi` | See the CPU count, interrupt controllers, firmware routes and active controller. `Wake timer` names what wakes the CPU, and `Timer IRQs` counts its interrupts. |
 | `protect` | Check active kernel page permissions and the guards around all six stacks and the heap. |
 | `memory` | Compare boot-time ranges, free 4 KiB frames, allocator overhead and kernel heap use. |
 | `stress 256` | Write and check two patterns across 1 MiB of scratch RAM, then release it. Use 1–256 pages or omit the count for 64. |
@@ -201,7 +204,7 @@ the shell**. The USB image requests 1920×1080.
 | --- | --- |
 | **RealOS hardware check** | Default after five seconds. Shows the build ID, processor, clock, display, memory and firmware routes. It **stops by design** before keyboard and timer interrupts, even if calibration fails. Restart to choose another entry. |
 | **RealOS shell** | Interactive console with automatic interrupt routing. Try `cpu`, `acpi`, `uptime`, `stress 256` and `keytest`. |
-| **RealOS shell (legacy PIC)** | Forces `irq=pic` for comparison if the normal shell has trouble on a compatible PC. |
+| **RealOS shell (legacy PIC)** | Forces `irq=pic` for comparison if the normal shell has trouble on a compatible PC. The PIT wakes the CPU every 10 ms here. |
 | **RealOS keyboard check** | Polls the keyboard with interrupts disabled and no timer. Tap A and Left to see key events. Esc ends the test and leaves the result visible. |
 
 The firmware can leave the keyboard flag clear even when the built-in
@@ -260,11 +263,11 @@ make -j1 check smoke crash-test usb-test
 | `make run ACCEL=kvm RESOLUTION=1920x1080` | Try hardware virtualization and a larger display on a KVM host. |
 | `make usb-image` | Build and check a 128 MiB GPT image with a FAT32 EFI system partition at `target/RealOS-v*.raw`. |
 | `make usb-run` | Boot this image through an emulated xHCI controller in QEMU. |
-| `make usb-test` | Test the report and normal shell with eight virtual CPUs, the PIC shell with one, polled input with HPET and PIT removed, and the report with neither timer nor keyboard. |
-| `make test` | Run processor, clock, ACPI, frame allocator, heap, paging, keyboard, path, file, editor, PCI, NVMe, partition table and disk format tests on the host. |
+| `make usb-test` | Test the report and normal shell with eight virtual CPUs, the PIC shell with one, polled input with HPET and PIT removed, and the report with neither timer nor keyboard. Both shells fly without typing, and the normal shell arms no timer while idle. |
+| `make test` | Run processor, clock, wake timer, wait, ACPI, frame allocator, heap, paging, keyboard, path, file, editor, PCI, NVMe, partition table and disk format tests on the host. |
 | `make check` | Run those tests, Rust formatting checks and Clippy on host and kernel code. |
-| `make smoke` | Exercise the shell, hardware probes, files and directories, including a note larger than 4 KiB, through QEMU keyboard events, screen captures and the serial log. Compare elapsed time to the host on HPET and PIT boots. Test the calendar clock around leap-day midnight. Restart the guest four times in two machines and check each fresh session. Power off q35 and i440fx guests from firmware ACPI mode and from legacy mode. Then run the cold-boot test on a disposable NVMe disk in separate QEMU processes. It covers failed writes, damaged saves and disks RealOS must leave alone. Finally, list the partitions of four read-only drives beside a data disk and check that none changed. |
-| `make crash-test` | Check 17 failure cases in disposable VMs, including a missing TSC, unavailable calibration, failed timer interrupts, stack overflow and a double fault. Requires GNU addr2line, nm and readelf. |
+| `make smoke` | Exercise the shell, hardware probes, files and directories, including a note larger than 4 KiB, through QEMU keyboard events, screen captures and the serial log. Compare elapsed time to the host on HPET and PIT boots. Check that an idle prompt arms no timer, boot without a PIT and try the TSC deadline under KVM when `/dev/kvm` is available. Test the calendar clock around leap-day midnight. Restart the guest four times in two machines and check each fresh session. Power off q35 and i440fx guests from firmware ACPI mode and from legacy mode. Then run the cold-boot test on a disposable NVMe disk in separate QEMU processes. It covers failed writes, damaged saves and disks RealOS must leave alone. Finally, list the partitions of four read-only drives beside a data disk and check that none changed. |
+| `make crash-test` | Check 18 failure cases in disposable VMs, including a missing TSC, unavailable calibration, a silent local timer, a PIC shell without a PIT, stack overflow and a double fault. Requires GNU addr2line, nm and readelf. |
 
 The ordinary image requests 1280×720. `RESOLUTION` changes this request
 only for the ordinary image. [scripts/qemu](scripts/qemu) accepts `ACCEL`,
@@ -286,7 +289,7 @@ in this example. [Build identification](docs/REFERENCES.md#identify-a-build)
 explains how to check the exact kernel and match a fault report.
 
 ```sh
-REALOS_USB=1 REALOS_IMAGE=target/RealOS-v0.2.1-b0034.raw scripts/qemu -serial stdio
+REALOS_USB=1 REALOS_IMAGE=target/RealOS-v0.2.1-b0040.raw scripts/qemu -serial stdio
 ```
 
 ## How it works
@@ -301,7 +304,9 @@ REALOS_USB=1 REALOS_IMAGE=target/RealOS-v0.2.1-b0034.raw scripts/qemu -serial st
   modes require four-level paging, write protection (WP) and execute
   disable (NX). The USB report shows WP + NX after the switch.
 - `src/acpi.rs` and `kernel/platform.rs` validate and decode the firmware
-  tables. `kernel/apic.rs` routes the timer and keyboard to the boot CPU.
+  tables. `kernel/apic.rs` routes the keyboard to the boot CPU and runs
+  its local timer in TSC-deadline or one-shot mode. `src/timer.rs`
+  measures the one-shot countdown and converts waits to counts.
 - `src/cpu.rs` decodes CPUID and control registers. `kernel/processor.rs`
   checks the processor at boot. `src/clock.rs` and `kernel/clock.rs` use
   the time stamp counter (TSC) for [monotonic time](docs/DESIGN.md#clock).
@@ -309,8 +314,9 @@ REALOS_USB=1 REALOS_IMAGE=target/RealOS-v0.2.1-b0034.raw scripts/qemu -serial st
   requires a usable rate. The keyboard check skips calibration.
 - `kernel/hardware.rs` handles serial output, the fallback PIC, the PIT,
   the CMOS clock and the keyboard interrupt queue. `src/rtc.rs` validates
-  and decodes clock readings. The CPU sleeps between events. The PIT
-  still wakes the CPU periodically while waiting for input.
+  and decodes clock readings. `src/wait.rs` sleeps until a key or a
+  deadline without losing a wakeup. No timer runs while the prompt waits
+  for a key. The PIT ticks only on the legacy PIC path.
 - `src/i8042.rs` handles the keyboard controller handshake.
   `src/keyboard.rs` decodes scan codes in the foreground.
 - `src/power.rs` chooses a restart method. `src/aml.rs` reads the `\_S5`

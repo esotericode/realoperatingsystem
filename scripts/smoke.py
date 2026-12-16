@@ -26,7 +26,7 @@ class Machine:
         self.process = subprocess.Popen(
             ["scripts/qemu", "-display", "none", "-serial", f"file:{self.serial}", "-qmp", "stdio",
              *([] if reboot else ["-no-reboot"]), *qemu_args],
-            env={**os.environ, "REALOS_DISK": "", "REALOS_CREATE_DISK": "0",
+            env={**os.environ, "REALOS_DISK": "", "REALOS_CREATE_DISK": "0", "REALOS_DRIVE": "",
                  "REALOS_IMAGE": str(image), "REALOS_MACHINE": machine, **options},
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
         )
@@ -856,12 +856,101 @@ def cold_boot(disk):
         "-drive", drive, "-device", "nvme,serial=other,drive=other"))
     try:
         vm.until("ready\n", timeout=30)
-        vm.command("disk", "Data disk unavailable: not the RealOS data disk.")
-        vm.command("format", "RealOS formats only an empty data disk.")
+        vm.command("disk", "No data disk. Files stay in RAM.\nDrive        NVMe at ")
+        vm.command("format", "No data disk. Files stay in RAM.")
     finally:
         vm.close()
     assert image_hash(foreign) == before
     print("Damaged snapshots fall back, and damaged, foreign, partly used and small disks stay unchanged",
+          flush=True)
+
+
+GPT_LAYOUT = """label: gpt
+
+size=16MiB,type=C12A7328-F81F-11D2-BA4B-00A0C93EC93B,name=EFI
+size=32MiB,type=0FC63DAF-8483-4772-8E79-3D69D8477DE4,name=root
+type=0657FD6D-A4AB-43C4-84E5-0933C84B4F4F,name="swap space"
+"""
+# The same table at either sector size, as RealOS lists it.
+GPT_LIST = """Partitions   GPT    3 of 128 entries used
+  #  Start      Size       Type                Name
+  1  1 MiB      16 MiB     EFI system          EFI
+  2  17 MiB     32 MiB     Linux filesystem    root
+  3  49 MiB     14 MiB     Linux swap          swap space
+"""
+
+
+def drives():
+    """Read-only drives beside the data disk. Each drive image must be
+    byte-for-byte unchanged, even where QEMU would allow writes."""
+    from data_disk import data_image, drive_image
+
+    with tempfile.TemporaryDirectory(dir=TARGET) as folder:
+        root = Path(folder)
+        images = {}
+        for name, sector in (("gpt", 512), ("gpt4k", 4096), ("backup", 512), ("blank", 512)):
+            image = root / f"{name}.img"
+            with image.open("xb") as out:
+                out.truncate(64 << 20)
+            if name != "blank":
+                subprocess.run(["sfdisk", "-q", "--no-reread", "--no-tell-kernel",
+                                "--sector-size", str(sector), image],
+                               input=GPT_LAYOUT, text=True, check=True)
+            images[name] = (image, sector)
+        # Damage the primary header's reserved field. Only the backup is intact.
+        data = bytearray(images["backup"][0].read_bytes())
+        data[512 + 20] ^= 1
+        images["backup"][0].write_bytes(data)
+        hashes = {name: image_hash(image) for name, (image, _) in images.items()}
+        disk = data_image(root / "data.img", TARGET / "realos.img", create=True)
+        for bad in (root, disk, root / "bad,name.img"):
+            try:
+                drive_image(bad, disk)
+            except ValueError:
+                continue
+            raise AssertionError(f"unsafe drive accepted: {bad}")
+
+        # The launcher attaches the first drive with QEMU refusing writes.
+        # OVMF restores a damaged primary GPT from its backup at boot, as
+        # UEFI 2.11 section 5.3.2 directs, so the damaged drive is read-only
+        # too. QEMU lets the others be written, so only RealOS keeps them
+        # intact. The data disk comes last on the bus, so its serial must
+        # pick it.
+        args = []
+        for name, (image, sector) in list(images.items())[1:]:
+            locked = ",readonly=on" if name == "backup" else ""
+            args += ["-drive", f"file={image},if=none,id={name},format=raw{locked}",
+                     "-device", f"nvme,serial=drive-{name},drive={name},"
+                     f"logical_block_size={sector},physical_block_size={sector}"]
+        args += ["-drive", f"file={disk},if=none,id=data,format=raw",
+                 "-device", "nvme,serial=realos-data,drive=data"]
+        vm = Machine(log=TARGET / "drives.log", qemu_args=tuple(args),
+                     REALOS_DRIVE=str(images["gpt"][0]))
+        try:
+            vm.until("ready\n", timeout=30)
+            assert "Empty data disk found." in vm.log() and "unavailable" not in vm.log(), vm.log()
+            vm.command("format", "Press Y to continue.")
+            vm.key("y")
+            vm.until("Disk formatted. Saves now go to the disk.")
+            vm.command("mkdir kept", "Directory created on the disk.")
+            offset = len(vm.log())
+            vm.command("disk")
+            vm.command("echo end", "$ echo end\nend\n")
+            shown = vm.log()[offset:]
+            vm.pixels("drives")
+            first, rest = GPT_LIST.split("\n", 1)
+            damaged = f"{first}\n             Primary table: GPT header checksum mismatch. Listed from the backup.\n{rest}"
+            for sector, listing in ((512, GPT_LIST), (4096, GPT_LIST), (512, damaged)):
+                assert f"read-only\nCapacity     64 MiB    {sector}-byte sectors\n{listing}" in shown, shown
+            assert "Partitions   None. The drive has no partition table.\n" in shown, shown
+            assert shown.count("Drive        NVMe at ") == 4, shown
+            assert "Contents     RealOS files, save " in shown, shown
+            disk_power_off(vm, "Files are saved on the disk.")
+        finally:
+            vm.close()
+        for name, (image, _) in images.items():
+            assert image_hash(image) == hashes[name], f"RealOS changed the {name} drive"
+    print("Read-only drives passed: GPT at 512 and 4096 bytes, backup fallback, blank, all unchanged",
           flush=True)
 
 
@@ -891,3 +980,4 @@ if __name__ == "__main__":
         for legacy in (False, True):
             power_off(model, legacy)
     data_disk()
+    drives()

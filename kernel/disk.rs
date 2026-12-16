@@ -1,7 +1,10 @@
-//! The NVMe data disk. Polled, one command at a time, with the device's
-//! interrupts masked. This step drives only QEMU's emulated controller.
-//! Every other NVMe controller, including the Dell's SSD, is listed and
-//! never touched beyond reading its PCI identity.
+//! NVMe drives. Polled, one command at a time, with the device's interrupts
+//! masked. This step drives only QEMU's emulated controller. Only the
+//! RealOS data disk, which the launcher marks with its serial, may be
+//! written. Every other drive is read-only: run() refuses any command but
+//! identification, queue creation and reads. Every other NVMe controller,
+//! including the Dell's SSD, is listed and never touched beyond reading
+//! its PCI identity.
 use crate::{
     hardware::{self, HZ, Serial},
     memory::Memory,
@@ -14,6 +17,7 @@ use core::{
 };
 use realos::{
     frames::PAGE,
+    gpt::Sectors,
     nvme::{self, Completion, Queue},
     pci::{self, Address, Config, Function},
     store::{BLOCK, Disk},
@@ -21,6 +25,8 @@ use realos::{
 
 /// QEMU's NVMe controller, Red Hat vendor ID (QEMU docs/specs/pci-ids.rst).
 pub const ALLOWED: (u16, u16) = (0x1b36, 0x0010);
+/// Most controllers driven: the data disk and four read-only drives.
+pub const MAX_CONTROLLERS: usize = 5;
 // Entries in each queue. Commands run one at a time.
 const ENTRIES: u16 = 16;
 // Bounce buffer pages, the most moved by one command.
@@ -63,15 +69,15 @@ impl Config for Ports {
 
 /// NVMe controllers on the PCI buses.
 pub struct Search {
-    /// The first controller this build may drive.
-    pub allowed: Option<Function>,
+    /// Controllers this build may drive, in bus order.
+    pub allowed: [Option<Function>; MAX_CONTROLLERS],
     /// The first controller it leaves alone, and how many there are.
     pub other: Option<Function>,
     pub others: usize,
 }
 pub fn search() -> Search {
     let mut found = Search {
-        allowed: None,
+        allowed: [None; MAX_CONTROLLERS],
         other: None,
         others: 0,
     };
@@ -79,8 +85,9 @@ pub fn search() -> Search {
         if f.class != pci::NVME {
             return;
         }
-        if (f.vendor, f.device) == ALLOWED && found.allowed.is_none() {
-            found.allowed = Some(f);
+        let free = found.allowed.iter_mut().find(|slot| slot.is_none());
+        if let (true, Some(slot)) = ((f.vendor, f.device) == ALLOWED, free) {
+            *slot = Some(f);
         } else {
             let _ = writeln!(
                 Serial,
@@ -116,11 +123,20 @@ pub struct Controller {
     list: Page,
     pages: usize,
     stopped: Option<&'static str>,
+    // The caller allows writes, if the drive is the data disk.
+    may_write: bool,
+    // Writes and flushes may reach the drive. Set only by reset().
+    writable: bool,
 }
 
 impl Controller {
     /// Map the registers, reserve DMA pages and bring the controller up.
-    pub fn start(memory: &mut Memory, function: Function) -> Result<Self, &'static str> {
+    /// It may write only if `may_write` and it is the RealOS data disk.
+    pub fn start(
+        memory: &mut Memory,
+        function: Function,
+        may_write: bool,
+    ) -> Result<Self, &'static str> {
         if (function.vendor, function.device) != ALLOWED {
             return Err("this NVMe controller is not used yet");
         }
@@ -172,18 +188,33 @@ impl Controller {
             list,
             pages: 1,
             stopped: None,
+            may_write,
+            writable: false,
         };
         c.reset()?;
         let _ = writeln!(
             Serial,
-            "[disk] {} at {}: {} sectors of {} bytes, version {:#x}",
+            "[disk] {} at {}: {} sectors of {} bytes, version {:#x}, {}",
             c.identity.model(),
             function.at,
             c.namespace.sectors,
             c.namespace.sector_size,
-            c.read32(nvme::VS)
+            c.read32(nvme::VS),
+            if c.writable { "data disk" } else { "read-only" }
         );
         Ok(c)
+    }
+
+    /// Whether this is the RealOS data disk, which may be written.
+    pub fn writable(&self) -> bool {
+        self.writable
+    }
+    /// Whether the drive holds a whole number of 4 KiB blocks.
+    pub fn whole_blocks(&self) -> bool {
+        self.namespace.sectors.is_multiple_of(self.per_block())
+    }
+    fn per_block(&self) -> u64 {
+        BLOCK as u64 / u64::from(self.namespace.sector_size)
     }
 
     fn read32(&self, offset: usize) -> u32 {
@@ -218,6 +249,7 @@ impl Controller {
     /// restarts it after park().
     fn reset(&mut self) -> Result<(), &'static str> {
         self.stopped = Some("disk not ready");
+        self.writable = false;
         let cc = self.read32(nvme::CC);
         if cc & 1 != 0 {
             self.write32(nvme::CC, cc & !1);
@@ -243,9 +275,6 @@ impl Controller {
             nvme::command(nvme::IDENTIFY, id, 0, data, [1, 0, 0, 0, 0, 0])
         })?;
         self.identity = nvme::Controller::decode(self.bounce_page());
-        if !self.identity.data_disk {
-            return Err("not the RealOS data disk");
-        }
         if self.identity.namespaces == 0 {
             return Err("no namespaces");
         }
@@ -255,13 +284,6 @@ impl Controller {
         self.namespace = nvme::Namespace::decode(self.bounce_page())?;
         if self.namespace.sector_size as usize > BLOCK {
             return Err("unsupported sector size");
-        }
-        if !self
-            .namespace
-            .sectors
-            .is_multiple_of(BLOCK as u64 / u64::from(self.namespace.sector_size))
-        {
-            return Err("disk size is not a whole number of blocks");
         }
         self.pages = BOUNCE.min(self.identity.max_pages.unwrap_or(u32::MAX) as usize);
         // I/O queue 1: physically contiguous, polled (sections 5.4 and 5.5).
@@ -274,6 +296,7 @@ impl Controller {
         self.run(false, |id| {
             nvme::command(nvme::CREATE_SQ, id, 0, sq, [size, 1 << 16 | 1, 0, 0, 0, 0])
         })?;
+        self.writable = self.may_write && self.identity.data_disk;
         Ok(())
     }
 
@@ -295,6 +318,8 @@ impl Controller {
         };
         let (slot, tail, id) = queue.submit();
         let entry = build(id);
+        // Refused commands leave the queue copy unused and unannounced.
+        nvme::permitted(io, entry[0] as u8, self.writable)?;
         // SAFETY: slot < entries, and 64-byte entries fit one page.
         let at = unsafe { sq.virt.cast::<u32>().add(usize::from(slot) * 16) };
         for (i, &dword) in entry.iter().enumerate() {
@@ -336,26 +361,40 @@ impl Controller {
         Ok(())
     }
 
-    // Move `pages` pages between the disk and the start of the bounce buffer.
-    fn transfer(&mut self, write: bool, block: u64, pages: usize) -> Result<(), &'static str> {
-        let per = (BLOCK / self.namespace.sector_size as usize) as u64;
+    // Move `count` sectors between the disk and the start of the bounce
+    // buffer. check() has limited them to the buffer.
+    fn transfer(&mut self, write: bool, sector: u64, count: usize) -> Result<(), &'static str> {
+        let bytes = count * self.namespace.sector_size as usize;
         let prp = nvme::prps(
             self.bounce[0].physical,
             self.bounce[1].physical,
             self.list.physical,
-            pages,
+            bytes.div_ceil(PAGE as usize),
         );
-        let count = (pages as u64 * per) as u16;
         self.run(true, |id| {
-            nvme::transfer(write, id, prp, block * per, count)
+            nvme::transfer(write, id, prp, sector, count as u16)
         })
     }
-    fn check(&self, block: u64, len: usize) -> Result<(), &'static str> {
+    // Check a request of `len` bytes from `sector`.
+    fn check(&self, sector: u64, len: usize) -> Result<(), &'static str> {
         // A timed-out request may still own the DMA pages. Even preparing
         // the next write must wait until a controller reset.
         if let Some(reason) = self.stopped {
             return Err(reason);
         }
+        let size = self.namespace.sector_size as usize;
+        let count = (len / size) as u64;
+        if !len.is_multiple_of(size)
+            || sector
+                .checked_add(count)
+                .is_none_or(|end| end > self.namespace.sectors)
+        {
+            return Err("request outside the disk");
+        }
+        Ok(())
+    }
+    // The first sector of a request in whole blocks.
+    fn block_sector(&self, block: u64, len: usize) -> Result<u64, &'static str> {
         let blocks = (len / BLOCK) as u64;
         if !len.is_multiple_of(BLOCK)
             || block
@@ -363,6 +402,34 @@ impl Controller {
                 .is_none_or(|end| end > self.blocks())
         {
             return Err("request outside the disk");
+        }
+        Ok(block * self.per_block())
+    }
+    // Each step fills at most the bounce buffer and respects MDTS. Steps
+    // and pages hold whole sectors, which are 512 to 4,096 bytes.
+    fn read_at(&mut self, sector: u64, buf: &mut [u8]) -> Result<(), &'static str> {
+        self.check(sector, buf.len())?;
+        let size = self.namespace.sector_size as usize;
+        let step = self.pages * PAGE as usize;
+        for (i, chunk) in buf.chunks_mut(step).enumerate() {
+            self.transfer(false, sector + (i * step / size) as u64, chunk.len() / size)?;
+            for (page, part) in self.bounce.iter().zip(chunk.chunks_mut(PAGE as usize)) {
+                // SAFETY: the start of a DMA page that the completed read filled.
+                unsafe { ptr::copy_nonoverlapping(page.virt, part.as_mut_ptr(), part.len()) };
+            }
+        }
+        Ok(())
+    }
+    fn write_at(&mut self, sector: u64, buf: &[u8]) -> Result<(), &'static str> {
+        self.check(sector, buf.len())?;
+        let size = self.namespace.sector_size as usize;
+        let step = self.pages * PAGE as usize;
+        for (i, chunk) in buf.chunks(step).enumerate() {
+            for (page, part) in self.bounce.iter().zip(chunk.chunks(PAGE as usize)) {
+                // SAFETY: the start of a DMA page that no command is using.
+                unsafe { ptr::copy_nonoverlapping(part.as_ptr(), page.virt, part.len()) };
+            }
+            self.transfer(true, sector + (i * step / size) as u64, chunk.len() / size)?;
         }
         Ok(())
     }
@@ -389,36 +456,33 @@ impl Controller {
     }
 }
 
+/// RealOS's format, in whole 4 KiB blocks. Writes reach only the data disk.
 impl Disk for Controller {
     fn blocks(&self) -> u64 {
-        self.namespace.sectors / (BLOCK as u64 / u64::from(self.namespace.sector_size))
+        self.namespace.sectors / self.per_block()
     }
     fn read(&mut self, block: u64, buf: &mut [u8]) -> Result<(), &'static str> {
-        self.check(block, buf.len())?;
-        let step = self.pages * BLOCK;
-        for (i, chunk) in buf.chunks_mut(step).enumerate() {
-            let pages = chunk.len() / BLOCK;
-            self.transfer(false, block + (i * self.pages) as u64, pages)?;
-            for (page, part) in self.bounce.iter().zip(chunk.chunks_mut(BLOCK)) {
-                // SAFETY: a whole DMA page that the completed read filled.
-                unsafe { ptr::copy_nonoverlapping(page.virt, part.as_mut_ptr(), BLOCK) };
-            }
-        }
-        Ok(())
+        let sector = self.block_sector(block, buf.len())?;
+        self.read_at(sector, buf)
     }
     fn write(&mut self, block: u64, buf: &[u8]) -> Result<(), &'static str> {
-        self.check(block, buf.len())?;
-        let step = self.pages * BLOCK;
-        for (i, chunk) in buf.chunks(step).enumerate() {
-            for (page, part) in self.bounce.iter().zip(chunk.chunks(BLOCK)) {
-                // SAFETY: a whole DMA page that no command is using.
-                unsafe { ptr::copy_nonoverlapping(part.as_ptr(), page.virt, BLOCK) };
-            }
-            self.transfer(true, block + (i * self.pages) as u64, chunk.len() / BLOCK)?;
-        }
-        Ok(())
+        let sector = self.block_sector(block, buf.len())?;
+        self.write_at(sector, buf)
     }
     fn flush(&mut self) -> Result<(), &'static str> {
         self.run(true, |id| nvme::command(nvme::FLUSH, id, 1, [0, 0], [0; 6]))
+    }
+}
+
+/// Partition tables, in the drive's own sectors.
+impl Sectors for Controller {
+    fn sector_size(&self) -> usize {
+        self.namespace.sector_size as usize
+    }
+    fn sectors(&self) -> u64 {
+        self.namespace.sectors
+    }
+    fn read(&mut self, lba: u64, buf: &mut [u8]) -> Result<(), &'static str> {
+        self.read_at(lba, buf)
     }
 }

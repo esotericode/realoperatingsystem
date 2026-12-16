@@ -18,7 +18,16 @@ if [ "${REALOS_USB:-0}" = 1 ]; then
         -device usb-storage,drive=media,bus=xhci.0,bootindex=1 "$@"
 else
     boot=${REALOS_IMAGE:-target/realos.img}
-    set -- -drive "file=$boot,format=raw,snapshot=on" "$@"
+    # An explicit boot index keeps the firmware from starting a bootable
+    # image attached as another drive, such as REALOS_DRIVE.
+    set -- -drive "file=$boot,if=none,id=boot,format=raw,snapshot=on" \
+        -device ide-hd,drive=boot,bootindex=1 "$@"
+fi
+if [ -n "${REALOS_DRIVE:-}" ]; then
+    # Another image for RealOS to read. QEMU refuses writes to it as well.
+    drive=$(python3 scripts/data_disk.py --drive "$REALOS_DRIVE" "${REALOS_DISK:-}")
+    set -- -drive "file=$drive,if=none,id=drive,format=raw,readonly=on" \
+        -device nvme,serial=realos-drive,drive=drive "$@"
 fi
 if [ -n "${REALOS_DISK:-}" ]; then
     # A disposable data disk with persistent writes, never the boot image.

@@ -58,6 +58,12 @@ disk-run: export REALOS_DISK = $(DATA_DISK)
 disk-run: image
 	REALOS_CREATE_DISK=1 scripts/qemu -serial stdio
 
+# The numbered USB image as a read-only NVMe drive, beside the data disk.
+.PHONY: drive-run
+drive-run: export REALOS_DISK = $(DATA_DISK)
+drive-run: usb-image
+	REALOS_CREATE_DISK=1 REALOS_DRIVE=target/realos-usb.img scripts/qemu -serial stdio
+
 smoke: image
 	python3 scripts/smoke.py
 

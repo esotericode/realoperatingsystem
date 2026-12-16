@@ -27,6 +27,18 @@ pub const FLUSH: u8 = 0x00;
 pub const WRITE: u8 = 0x01;
 pub const READ: u8 = 0x02;
 
+/// Whether the driver may submit a command. This is the one place that
+/// enforces a read-only drive: it may be identified, given its I/O queues
+/// and read. Only a writable drive may also take Write and Flush.
+pub fn permitted(io: bool, opcode: u8, writable: bool) -> Result<()> {
+    match (io, opcode) {
+        (false, IDENTIFY | CREATE_CQ | CREATE_SQ) | (true, READ) => Ok(()),
+        (true, WRITE | FLUSH) if writable => Ok(()),
+        (true, WRITE | FLUSH) => Err("the drive is read-only"),
+        _ => Err("NVMe command not allowed"),
+    }
+}
+
 /// The fields of CAP that RealOS depends on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Capabilities {
@@ -288,6 +300,27 @@ mod tests {
         assert_eq!((failed.id, failed.phase, failed.status), (3, false, 2));
         assert_eq!(shutdown(0x46_0001 | 3 << 14), 0x46_4001);
         assert!(shutdown_done(0x9) && !shutdown_done(0x5));
+    }
+
+    #[test]
+    fn read_only_drives_take_only_identification_queues_and_reads() {
+        for writable in [false, true] {
+            for io in [false, true] {
+                for opcode in 0..=u8::MAX {
+                    let expected = match (io, opcode) {
+                        (false, 0x01 | 0x05 | 0x06) | (true, 0x02) => Ok(()),
+                        (true, 0x00 | 0x01) if writable => Ok(()),
+                        (true, 0x00 | 0x01) => Err("the drive is read-only"),
+                        _ => Err("NVMe command not allowed"),
+                    };
+                    assert_eq!(
+                        permitted(io, opcode, writable),
+                        expected,
+                        "{io} {opcode:#x}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

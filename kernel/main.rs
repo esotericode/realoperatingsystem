@@ -129,7 +129,7 @@ fn command(
                 ("edit PATH", "Open or create a text file"),
                 ("ls", "List a directory. Use cat PATH or rm PATH"),
                 ("mkdir DIR", "Make a directory. Use cd DIR and pwd"),
-                ("disk", "Data disk status. format prepares an empty one"),
+                ("disk", "Drives and partitions. format prepares a data disk"),
                 ("about", "Overview. Try cpu, memory and display"),
                 ("memmap", "Inspect ranges. Try stress to test RAM"),
                 ("protect", "Check page permissions and stack guards"),

@@ -3,7 +3,8 @@ import re
 import subprocess
 import time
 
-from smoke import Machine, TARGET, flight_without_typing, frame_use, idle_without_timer, protections
+from smoke import (Machine, TARGET, flight_without_typing, frame_use, idle_without_timer,
+                   protections, selftest)
 from usb_image import OUTPUT
 
 MINT = bytes.fromhex("72edcf")
@@ -74,6 +75,8 @@ def shell(vm, legacy):
     vm.command("uptime", "Uptime:")
     vm.pixels("usb-pic" if legacy else "usb-apic")
     vm.command("echo awake", "\nawake\n")
+    selftest(vm, 1 if legacy else 8, legacy=legacy,
+             screenshot="selftest-pic" if legacy else "selftest-usb")
     if legacy:
         vm.command("acpi", "Wake timer   PIT every 10 ms")
     else:

@@ -302,16 +302,23 @@ initial image offset, selectors and control registers. The
 [Writing an OS in Rust discussion of double faults](https://os.phil-opp.com/double-fault-exceptions/)
 explains why a CPU entry stack matters when the old stack is unusable.
 
-`make crash-test` uses a separate kernel labeled `-test` for fourteen injected
-cases. Its ELF is `target/diagnostics/x86_64-unknown-none/release/realos`.
-The tests cover two panic stages, an invalid instruction,
-a null read, a kernel stack guard, a double fault during page-fault entry,
-writes to code and descriptor memory, stack execution, an absent
-direct-map alias, the heap guard, allocation failure, a masked local
-timer and a fault after a completed report. The regular ELF has no injection switches. Five more boots use that
-regular kernel with a hidden TSC, no calibration sources, a missing keyboard
-controller, a PIC shell without a PIT or a QEMU-injected NMI. The tests check the report, matching build,
-screen stability and applicable source addresses or linker symbols.
+`make crash-test` uses a separate kernel labeled `-test` for 16 injected
+crash cases and four multicore checks. Its ELF is
+`target/diagnostics/x86_64-unknown-none/release/realos`.
+The crashes cover two panic stages, a panic on another CPU, a CPU that
+ignores the stop request, an invalid instruction, a null read, a kernel
+stack guard, a double fault during page-fault entry, writes to code and
+descriptor memory, stack execution, an absent direct-map alias, the heap
+guard, allocation failure, a masked local timer and a fault after a
+completed report. The [multicore checks](DESIGN.md#evidence-3) also
+verify that `selftest` identifies the failing row and that pressing Esc
+before the idle test finishes leaves no misleading totals.
+
+The regular ELF has no injection switches. Five more boots use that
+kernel with a hidden TSC, no calibration sources, a missing keyboard
+controller, a PIC shell without a PIT or a QEMU-injected NMI. The tests
+check the report, matching build, screen stability and applicable source
+addresses or linker symbols.
 
 The entry stack label comes from the address of the actual saved frame.
 The reporter halts the boot CPU and leaves the report visible. It cannot

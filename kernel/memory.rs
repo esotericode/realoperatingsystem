@@ -141,9 +141,9 @@ impl Memory {
         }
         true
     }
-    fn probe(&mut self, count: usize) -> Result<(), &'static str> {
+    pub fn probe(&mut self, count: usize) -> Result<(), &'static str> {
         let mut batch: [Option<Frame>; 256] = [const { None }; 256];
-        let frames = &mut batch[..count];
+        let frames = batch.get_mut(..count).ok_or("Too many scratch frames.")?;
         let before = self.pool.free();
         let full = frames.iter_mut().all(|f| {
             *f = self.pool.allocate();

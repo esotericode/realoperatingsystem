@@ -15,7 +15,8 @@ timer and counts its interrupts. Shared kernel state has an [owner or a
 lock](DESIGN.md#sharing). The boot CPU [checks each processor](DESIGN.md#processors)
 before admitting it to work. Idle CPUs halt and wake on demand. A
 crash reporter sends NMIs to stop the others. `cpus` shows each CPU's
-state.
+state. The [hardware self-test](DESIGN.md#hardware-self-test) checks
+processor startup, timers, memory and keyboard wake in one run.
 
 RealOS boots through UEFI and Limine. The shell,
 editor and drivers run on the boot CPU in the kernel. QEMU can save a
@@ -225,7 +226,10 @@ toward it.
     shutdown on the Dell and in QEMU.
 22. **USB.** Add xHCI, then HID keyboards and mice. Unplug a device while
     a program waits for input and reconnect it. Read removable storage
-    through the same block and FAT32 interfaces.
+    through the same block and FAT32 interfaces. Once removable writes
+    are reliable, let the owner [save logs and test reports to a USB
+    stick](DESIGN.md#saving-reports-to-a-usb-stick). Test recovery of
+    crash records separately, including interrupted writes and unplugging.
 23. **Touchpad.** Bring up the Dell's LPSS I2C controller, GPIO interrupt
     and HID over I2C. The same application should accept pointer events
     from a USB mouse and the touchpad.
@@ -268,34 +272,29 @@ The following approach is provisional.
 
 ## Pending hardware session
 
-Use `v0.2.1-b0051`, displayed kernel ID `7f22720f49f6b51f`. It includes
-the [processor review](#processors) fixes. The latest
-confirmed Dell test remains b0023. Physical NVMe access remains deferred.
-Files on the Dell still last for one boot.
+Use `v0.2.1-b0053`, displayed kernel ID `8ee6a300e1fa4b75`. The last
+confirmed Dell test remains b0023. Files still live in RAM for one boot.
 
-1. Photograph the default **hardware check**, including the build ID,
-   `Monotonic` and `Power off` lines. The report stops by design and
-   still runs on one core.
-2. Restart, select **RealOS shell** and run `cpu`. Capture the clock,
-   TSC rate, sampling and fallback lines. Run `uptime` twice several
-   seconds apart.
-3. Run `cpus` and photograph it. Every core should be online and all
-   but CPU 0 idle. Run `cpus test` and photograph its results. Include
-   any offline warning, clock disagreement or incomplete check.
-4. Run `acpi` and capture the `Active IRQs`, `Wake timer` and
-   `Timer IRQs` lines. The Dell's processor should offer the TSC
-   deadline. Wait about ten seconds without typing and run `acpi` again.
-   The local APIC count should not change. Try `flight` without typing,
-   then press Esc and type a command to check that the prompt responds.
-5. Optionally restart into **RealOS shell (legacy PIC)** and try `flight`
-   there. Its `Wake timer` line should say the PIT ticks every 10 ms, and
-   `cpus` should say the other cores stay parked.
-6. Optional checks from v0.2.0 are still useful. Run `edit test.txt`,
-   type a line and press Esc twice. Check for `Discarded. test.txt was
-   not created.` When done, try `shutdown` and confirm with Y.
+1. Boot the USB stick with F12. On the RealOS menu, press Down once and
+   Enter within five seconds for **RealOS shell**. The default hardware
+   check stops before the shell and runs on just the boot CPU.
+2. Type `selftest` and press Enter. When prompted, wait about five seconds
+   without typing, then press Space once. No stopwatch is needed.
+3. Photograph the results from the build ID through the totals, including
+   any failures or skips. Press Esc to return to the shell.
 
-If the shell stops with a report, photograph it and try steps 2 and 4
-with `v0.2.1-b0040`, which starts no other cores. Record actual results
+On the normal multicore path with a working firmware clock, expect
+`11 passed    0 failed    0 skipped`. A stuck test, an unexpected skip
+or an incomplete boot is useful evidence too. Capture the last visible
+screen and the menu choice. If the normal shell cannot run the test,
+try **RealOS shell (legacy PIC)** for comparison. It deliberately skips
+multicore coverage, sharing and tickless idle. If Space was too early,
+repeat the test and leave a longer pause.
+
+Use `cpus` for individual CPU states, `cpu` for clock calibration details
+and `acpi` for timer and routing details when investigating a failure.
+If both shells fail, the default **RealOS hardware check** and separate
+**RealOS keyboard check** work without the shell. Record actual observations
 with the build ID in the [hardware record](DESIGN.md#hardware-record).
 
 ## Completed
@@ -370,6 +369,21 @@ Build b0051 passed 154 regular host tests, formatting, Clippy, smoke,
 all USB entries in QEMU. An additional 14-CPU KVM guest ran `cpus test`
 three times in one boot. It completed all 3,900 wakeups and reported
 7 KiB of live heap before and after each run. The Dell test is pending.
+
+Build b0053 adds `selftest` to the shell. It passed 159 regular host
+tests (two optional data replays ignored), formatting, Clippy, smoke,
+21 crash cases, four multicore fault cases and all USB entries in
+QEMU. The two-CPU emulated shell, eight-CPU KVM shell and eight-CPU USB
+shell reported eleven passes. The USB PIC shell reported five passes
+and three expected skips. The injected faults each marked the affected
+row as failed, including partial startup when both online CPUs passed
+the sharing tests. In a one-CPU KVM guest the RTC comparison skipped
+a disabled clock and a brief wait, then passed with a longer pause.
+
+A separate 14-CPU KVM guest
+completed three consecutive runs with a note in RAM and the night sky
+enabled. All 3,900 wakeups succeeded. The note, free frame count and
+7 KiB of reported heap use were unchanged after each run.
 
 Step 5 still starts with one CPU. Decide how to handle incomplete clock
 checks as well as clock skew before moving threads between CPUs.

@@ -145,6 +145,14 @@ def sharing_faults():
                         assert "clock check incomplete: missing cross-CPU samples" in log, log
                         assert "TSC agrees" not in log, log
                     assert "no block overwritten, all freed" in report, report
+            offset = len(vm.log())
+            vm.command("selftest", "press Space", timeout=60)
+            report = vm.log()[offset:]
+            label = {"heap-check": "Heap", "cpu-failures": "CPUs"}.get(case, "Clock")
+            assert f"FAIL  {label}" in report, report
+            vm.key("esc")
+            vm.until("Hardware test closed.", offset)
+            assert " passed    " not in vm.log()[offset:], vm.log()
             print(f"{case} regression passed", flush=True)
         finally:
             vm.close()

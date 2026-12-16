@@ -78,6 +78,10 @@ impl Console {
         (top, ((v.h - top - v.ch * 2) / v.ch).min(64))
     }
 
+    pub fn sky(&self) -> Option<Sky> {
+        self.sky
+    }
+
     pub fn next_sky(&self) -> Sky {
         self.sky.map(Sky::next).unwrap_or_default()
     }
@@ -134,6 +138,17 @@ impl Console {
     }
     pub fn text(&mut self, style: Ink, text: &str) {
         self.styled(style, format_args!("{text}"));
+    }
+    /// Show a temporary line until the next flush. Keep the full
+    /// sequence in the serial log if a later check stalls.
+    pub fn progress(&mut self, text: &str) {
+        debug_assert!(self.col == 0 && text.is_ascii() && !text.contains('\n'));
+        let start = self.row * self.cols;
+        self.text(Ink::Command, &text[..text.len().min(self.cols)]);
+        let _ = writeln!(Serial);
+        self.flush();
+        self.cells[start..start + self.cols].fill(BLANK);
+        self.col = 0;
     }
     /// cat starts on a new row and draws once, after output is complete.
     /// Keep serial output intact but avoid scrolling a full screen for

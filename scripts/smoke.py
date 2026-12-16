@@ -440,6 +440,39 @@ def tsc_deadline():
         vm.close()
 
 
+def selftest(vm, cpus, *, legacy=False, screenshot=None):
+    """Run the same one-screen check as the Dell owner."""
+    offset = len(vm.log())
+    vm.command("selftest", "press Space", timeout=60)
+    time.sleep(1.3)  # Span at least one whole RTC second.
+    vm.key("spc")
+    vm.until(" skipped\n", offset, timeout=8)
+    report = vm.log()[offset:]
+    assert report.count(" passed    ") == 1 and "FAIL  " not in report, report
+    for label in ("Timer", "Guards", "RAM", "RTC", "Keyboard"):
+        assert f"PASS  {label}" in report, report
+    assert "0 dropped scan codes" in report, report
+    if legacy:
+        for label in ("CPUs", "Sharing", "Idle"):
+            assert f"SKIP  {label}" in report, report
+        assert re.search(r"0 APIC and [1-9]\d* PIT timer IRQs", report), report
+        assert "5 passed    0 failed    3 skipped" in report, report
+    else:
+        assert f"{cpus} enabled, {cpus} started, {cpus} online, {cpus - 1} idle" in report, report
+        for label in ("CPUs", "Lock", "Heap", "Clock", "Wakeups", "Idle"):
+            assert f"PASS  {label}" in report, report
+        jobs = (cpus - 1) * 100
+        assert f"{jobs} of {jobs} jobs answered" in report, report
+        assert "0 APIC and 0 PIT timer IRQs" in report, report
+        assert "11 passed    0 failed    0 skipped" in report, report
+    if screenshot:
+        vm.pixels(screenshot)
+    vm.key("esc")
+    vm.until("Hardware test closed.", offset)
+    vm.command("echo awake", "\nawake\n")
+    print(f"Hardware selftest passed on {cpus} CPUs, legacy={legacy}", flush=True)
+
+
 def processors(cpus, label, accel="tcg", qemu_args=()):
     """Every CPU QEMU starts comes online, takes tagged work after an IPI
     woke it, agrees on the TSC and passes the sharing checks."""
@@ -487,6 +520,8 @@ def processors(cpus, label, accel="tcg", qemu_args=()):
         assert f"CPU stacks     {cpus - 1} CPUs, {(cpus - 1) * 48} frames" in vm.log()[offset:]
         assert managed - free == tables + fixed, (free, managed, tables, fixed)
         idle_without_timer(vm, "Local APIC")
+        if cpus == 2 or accel == "kvm":
+            selftest(vm, cpus)
         print(f"{cpus} CPUs online under {accel.upper()} ({label}): tagged work, IPI wakeups, "
               "TSC agreement, lock, heap and stack accounting passed", flush=True)
     finally:

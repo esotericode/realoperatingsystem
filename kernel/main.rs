@@ -21,6 +21,7 @@ mod platform;
 mod power;
 mod processor;
 mod scene;
+mod selftest;
 mod storage;
 mod sync;
 mod video;
@@ -152,6 +153,7 @@ fn command(
                 ("disk", "Drives and partitions. format prepares a data disk"),
                 ("about", "Overview. Try cpu, cpus, memory and display"),
                 ("memmap", "Inspect ranges. Try stress to test RAM"),
+                ("selftest", "Check processors, timers, memory and idle wake"),
                 ("protect", "Check page permissions and stack guards"),
                 ("dmesg", "Boot log. Try acpi for interrupt routes"),
                 ("keytest", "Inspect keyboard events. Esc returns."),
@@ -238,6 +240,13 @@ fn command(
             let _ = writeln!(c, "Wake timer   {}", hardware::WakeSource);
             let (local, pit) = hardware::timer_interrupts();
             let _ = writeln!(c, "Timer IRQs   {local} local APIC, {pit} PIT");
+        }
+        "selftest" => {
+            if args.is_empty() {
+                selftest::run(c, kb, memory, machine, time);
+            } else {
+                c.text(Ink::Error, "Run selftest without arguments. Esc returns.\n");
+            }
         }
         "cpu" => processor::report(c, time),
         "cpus" => match args {

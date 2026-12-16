@@ -171,7 +171,10 @@ extern "C" fn keyboard_interrupt() {
 /// boot CPU, where the shell also runs, so masking interrupts covers the
 /// queue check and the decision to halt. Other CPUs' jobs use a
 /// realos::wait::Doorbell instead, in crate::cpus.
-struct BootCpu;
+#[derive(Default)]
+struct BootCpu {
+    halted: bool,
+}
 impl realos::wait::Idle for BootCpu {
     type Event = u8;
     fn take(&mut self) -> Option<u8> {
@@ -193,6 +196,7 @@ impl realos::wait::Idle for BootCpu {
         crate::apic::disarm();
     }
     fn halt(&mut self) {
+        self.halted = true;
         // STI delays interrupt delivery until after HLT, closing the
         // lost-wakeup window. The handler runs, then CLI masks again.
         // SAFETY: ring 0. Only the timer and keyboard are unmasked.
@@ -204,9 +208,13 @@ impl realos::wait::Idle for BootCpu {
 /// between interrupts. Without a deadline no timer is armed. Call with
 /// interrupts enabled, which is how the shell always runs.
 pub fn byte(until: Option<Instant>) -> Option<u8> {
+    wait_byte(&mut BootCpu::default(), until)
+}
+
+fn wait_byte(cpu: &mut BootCpu, until: Option<Instant>) -> Option<u8> {
     // Masking and unmasking are compiler barriers for the queue accesses.
     assert!(Local::mask(), "wait with interrupts masked");
-    let result = realos::wait::next(&mut BootCpu, until);
+    let result = realos::wait::next(cpu, until);
     // A timer interrupt raised before disarm arrives here and only wakes
     // the CPU.
     Local::restore(true);
@@ -215,7 +223,7 @@ pub fn byte(until: Option<Instant>) -> Option<u8> {
 
 // CMOS RAM index and data ports. Index bit 7 masks NMI on PCs and the
 // index port is often write-only, so keep NMIs enabled, as Linux does.
-// The lock keeps each index write with its data read. Only `date` reads
+// The lock keeps each index write with its data read. Only the shell reads
 // the clock today. No handler does.
 static CMOS: Lock<()> = Lock::new("CMOS", ());
 fn cmos(index: u8) -> u8 {
@@ -303,9 +311,16 @@ pub fn pit_countdown(
 
 /// Sleep until the next decoded key press.
 pub fn key(kb: &mut realos::Keyboard) -> realos::Key {
+    idle_key(kb).0
+}
+
+/// Also tell the hardware test whether this wait actually halted.
+/// A queued key alone gives no evidence of waking from idle.
+pub fn idle_key(kb: &mut realos::Keyboard) -> (realos::Key, bool) {
+    let mut cpu = BootCpu::default();
     loop {
-        if let Some(key) = byte(None).and_then(|b| kb.decode(b)) {
-            return key;
+        if let Some(key) = wait_byte(&mut cpu, None).and_then(|b| kb.decode(b)) {
+            return (key, cpu.halted);
         }
     }
 }

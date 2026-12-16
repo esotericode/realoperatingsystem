@@ -494,7 +494,7 @@ impl Memory {
         Ok(())
     }
 
-    pub fn protection(&mut self, c: &mut Console) {
+    pub fn audit(&mut self) -> Result<usize> {
         let (cr0, cr3, _) = control();
         let root = self.root.as_ref().unwrap();
         let store = Tables {
@@ -506,11 +506,28 @@ impl Memory {
             || !nx_enabled()
             || !check(root, &store, self.cpus)
         {
-            c.text(Ink::Error, "Kernel protection check failed.\n");
-            return;
+            return Err("Kernel protection check failed.");
         }
+        if let Some((start, len)) = self.heap
+            && (!root.matches(&store, start - PAGE, None)
+                || !root.matches(&store, start + len, None))
+        {
+            return Err("Kernel heap guard check failed.");
+        }
+        Ok(root.pages())
+    }
+
+    pub fn protection(&mut self, c: &mut Console) {
+        let pages = match self.audit() {
+            Ok(pages) => pages,
+            Err(e) => {
+                c.styled(Ink::Error, format_args!("{e}\n"));
+                return;
+            }
+        };
+        let (_, cr3, _) = control();
         c.text(Ink::Heading, "Kernel memory protections\n");
-        let _ = writeln!(c, "Page tables    {} frames    CR3 {cr3:#x}", root.pages());
+        let _ = writeln!(c, "Page tables    {pages} frames    CR3 {cr3:#x}");
         let _ = writeln!(c, "Text           Read + execute    No writable alias");
         let _ = writeln!(
             c,
@@ -532,12 +549,7 @@ impl Memory {
                 "Other CPUs", self.cpus
             );
         }
-        if let Some((start, len)) = self.heap {
-            if !root.matches(&store, start - PAGE, None) || !root.matches(&store, start + len, None)
-            {
-                c.text(Ink::Error, "Kernel heap guard check failed.\n");
-                return;
-            }
+        if let Some((_, len)) = self.heap {
             let _ = writeln!(
                 c,
                 "{:<15}{:>3} MiB    Both guards unmapped",

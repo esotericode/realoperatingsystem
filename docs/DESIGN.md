@@ -792,6 +792,82 @@ sharing checks. Fault injection is compiled out of the regular image.
 Untested: firmware that locks x2APIC, a CPU that never arrives, a CPU
 whose timer fails and the Dell's processors.
 
+## Hardware self-test
+
+The normal shell's `selftest` combines the checks needed for the
+[next Dell session](ROADMAP.md#pending-hardware-session). The USB menu's
+default hardware check still works before keyboard and timer setup.
+The shell command needs both. It has no disk handle, never changes the
+firmware clock and never triggers a fault on purpose. The crash and
+fault-injection suites run separately in disposable guests.
+
+[kernel/selftest.rs](../kernel/selftest.rs) prints each result as it
+arrives, with the same text on serial. The build label, kernel ID,
+processor, clock source and rate, usable RAM, interrupt route and wake
+timer identify the run. The result stays on screen until Esc. Esc at
+the Space prompt leaves without giving a verdict on an unfinished run.
+
+- **CPUs.** Compare ACPI's enabled count with Limine's started count,
+  online CPUs and idle workers. Report the first offline CPU. The normal
+  shell flags partial startup or an unexpected fallback to the PIC.
+- **Timer.** On the APIC path arm three separate deadlines at the same
+  interval `flight` uses. Check actual interrupt delivery and show the
+  range of waits. The foreground polls with the existing one-second
+  startup timeout so a missing interrupt cannot leave the CPU asleep.
+  On the PIC path observe three periodic PIT ticks instead. The measured
+  times have no speed target.
+- **Guards and RAM.** Use the same checks as `protect` and `stress 256`.
+  Only the allocator's 256 scratch frames get the test patterns. Release
+  them and check the free count. This samples 1 MiB of RAM.
+- **Lock, heap, clock and wakeups.** Use the same work and result checks
+  as [`cpus test`](#processors). A failed CPU count remains a failure
+  even if the online CPUs complete every job. With one online CPU the
+  combined sharing row says `SKIP`.
+- **Idle, RTC and keyboard.** Ask for Space after a short pause. Count
+  timer interrupts across the normal shell wait and dropped scan codes
+  during the run. Require the CPU to have actually halted. A Space
+  already in the queue prompts another attempt. The APIC path should
+  see zero timer interrupts. A countdown would itself require a timer.
+  The legacy PIC shell skips the CPU coverage and tickless idle checks.
+
+[src/selftest.rs](../src/selftest.rs) compares uptime through idle with
+the change in the [firmware clock](#date-and-time), including midnight.
+The two RTC samples have one-second resolution. Bound the expected
+change by rounding down the interval between reads and rounding up the
+interval around both reads. Skip an unavailable RTC or a wait too brief
+to distinguish the clocks. Waiting about five seconds gives several
+ticks of evidence without requiring an accurately timed keypress.
+A disagreement deserves inspection of both clocks. This test cannot
+tell which source drifted.
+
+These checks assume the shell owns the foreground, no other work is
+scheduled on idle CPUs and heap use can be compared across the run.
+When background threads arrive, isolate test allocations and account
+for scheduled deadlines and busy CPUs before applying these verdicts.
+
+### Saving reports to a USB stick
+
+The owner would like to bring back a file from the Dell instead of taking
+photos. RealOS currently relies on firmware to boot from USB and has no
+USB storage driver. Once [removable storage](ROADMAP.md#v090-platform-and-input)
+supports reliable writes, start with an explicit save action in a working
+shell. Let the owner select a destination, review a text report with
+the build ID, boot log and test results, and see when it is safe to
+remove the stick. Keep identifiers and private data out by default.
+Leave existing reports and the boot files intact.
+
+A crash can strand the filesystem lock or the USB driver on a stopped
+CPU. Preserve the [crash reporter's](#crash-reports) screen and serial
+output first. One option to evaluate is a small, preallocated record
+on explicitly prepared media, with a bounded polling path that needs
+no heap, normal filesystem locks or other CPUs. If that path cannot
+run safely, leave the screen report available. On a subsequent boot,
+recognize complete records by length and checksum and offer to export
+them. Test interrupted writes, absent or unplugged media and a crash
+during normal I/O on disposable images. A full memory dump could include
+private documents and would need a separate opt-in. The capture method
+and on-disk layout are open.
+
 ## Latitude 5520 keyboard handoff
 
 On this Dell, Linux identifies a translated PS/2 keyboard on IRQ1 with

@@ -709,7 +709,7 @@ impl fmt::Display for Agreement {
     }
 }
 
-fn state_name(cpu: &Cpu) -> &'static str {
+pub fn state_name(cpu: &Cpu) -> &'static str {
     match cpu.state() {
         ONLINE if cpu.number == number() => "this CPU",
         ONLINE if cpu.doorbell.listening() => "idle",
@@ -809,16 +809,82 @@ fn allocate(_: &'static Cpu) -> u64 {
 
 const WAKE_ROUNDS: u64 = 100;
 
+/// The same checks feed the detailed command and the hardware test.
+pub fn sharing(mut row: impl FnMut(&str, bool, fmt::Arguments<'_>)) -> Result<(), &'static str> {
+    let n = online();
+    if n < 2 {
+        return Err("Only one CPU is running RealOS.");
+    }
+    if all().iter().any(|c| c.online() && c.mailbox.busy()) {
+        return Err("Previous CPU work is still running. Try again.");
+    }
+    *COUNTER.lock() = 0;
+    let lock = everywhere(contend);
+    let total = *COUNTER.lock();
+    match lock {
+        Ok(_) => row(
+            "Lock",
+            total == n as u64 * INCREMENTS,
+            format_args!("{n} CPUs x {INCREMENTS} increments, total {total}"),
+        ),
+        Err(e) => row("Lock", false, format_args!("incomplete: {e}")),
+    }
+    let used = || crate::heap::usage().expect("heap initialized").0;
+    let before = used();
+    let heap = everywhere(allocate);
+    let after = used();
+    match heap {
+        Ok(0) if before == after => row(
+            "Heap",
+            true,
+            format_args!("{n} CPUs x {STEPS} steps, no block overwritten, all freed"),
+        ),
+        Ok(errors) => row(
+            "Heap",
+            false,
+            format_args!("{errors} overwritten blocks, {before} -> {after} bytes used"),
+        ),
+        Err(e) => row("Heap", false, format_args!("incomplete: {e}")),
+    }
+    let agreement = agree_everywhere();
+    row(
+        "Clock",
+        agreement.error.is_none() && agreement.behind == 0 && agreement.handoffs > 0,
+        format_args!("{agreement}"),
+    );
+    let mut verified = 0;
+    let mut first_error = None;
+    for cpu in all().iter().filter(|c| c.online() && c.number != number()) {
+        for _ in 0..WAKE_ROUNDS {
+            if let Err(e) = check(cpu) {
+                first_error.get_or_insert((cpu.number, e));
+                break;
+            }
+            verified += 1;
+        }
+    }
+    let expected = (n as u64 - 1) * WAKE_ROUNDS;
+    match first_error {
+        Some((cpu, e)) => row(
+            "Wakeups",
+            false,
+            format_args!("{verified} of {expected} verified. CPU {cpu}: {e}"),
+        ),
+        None => row(
+            "Wakeups",
+            verified == expected,
+            format_args!("{verified} of {expected} jobs answered with an IPI wakeup"),
+        ),
+    }
+    Ok(())
+}
+
 /// The `cpus test` command: sharing checks across every online CPU.
 pub fn test(c: &mut crate::console::Console) {
     use crate::console::Ink;
     let n = online();
-    if n < 2 {
-        c.text(Ink::Error, "Only one CPU is running RealOS.\n");
-        return;
-    }
     let started = boot::processors().map_or(1, |mp| mp.cpus().len());
-    if n < started {
+    if n > 1 && n < started {
         c.styled(
             Ink::Error,
             format_args!(
@@ -827,77 +893,17 @@ pub fn test(c: &mut crate::console::Console) {
             ),
         );
     }
-    if all().iter().any(|c| c.online() && c.mailbox.busy()) {
-        c.text(
-            Ink::Error,
-            "Previous CPU work is still running. Try again.\n",
-        );
-        return;
-    }
     let mut passed = true;
-    let mut row = |c: &mut crate::console::Console, ok: bool, args: fmt::Arguments<'_>| {
+    let ran = sharing(|label, ok, detail| {
         passed &= ok;
-        c.styled(if ok { Ink::Plain } else { Ink::Error }, args);
-    };
-    *COUNTER.lock() = 0;
-    let lock = everywhere(contend);
-    let total = *COUNTER.lock();
-    match lock {
-        Ok(_) => row(
-            c,
-            total == n as u64 * INCREMENTS,
-            format_args!("Lock         {n} CPUs x {INCREMENTS} increments, total {total}\n"),
-        ),
-        Err(e) => row(c, false, format_args!("Lock         incomplete: {e}\n")),
-    }
-    let used = || crate::heap::usage().expect("heap initialized").0;
-    let before = used();
-    let heap = everywhere(allocate);
-    let after = used();
-    match heap {
-        Ok(0) if before == after => row(
-            c,
-            true,
-            format_args!(
-                "Heap         {n} CPUs x {STEPS} steps, no block overwritten, all freed\n"
-            ),
-        ),
-        Ok(errors) => row(
-            c,
-            false,
-            format_args!(
-                "Heap         {errors} overwritten blocks, {before} -> {after} bytes used\n"
-            ),
-        ),
-        Err(e) => row(c, false, format_args!("Heap         incomplete: {e}\n")),
-    }
-    let agreement = agree_everywhere();
-    row(
-        c,
-        agreement.error.is_none() && agreement.behind == 0 && agreement.handoffs > 0,
-        format_args!("Clock        {agreement}\n"),
-    );
-    let mut verified = 0;
-    for cpu in all().iter().filter(|c| c.online() && c.number != number()) {
-        for _ in 0..WAKE_ROUNDS {
-            if let Err(e) = check(cpu) {
-                row(
-                    c,
-                    false,
-                    format_args!("Wakeups      CPU {}: {e}\n", cpu.number),
-                );
-                break;
-            }
-            verified += 1;
-        }
-    }
-    let expected = (n as u64 - 1) * WAKE_ROUNDS;
-    row(
-        c,
-        verified == expected,
-        format_args!("Wakeups      {verified} of {expected} jobs answered with an IPI wakeup\n"),
-    );
-    if passed {
+        c.styled(
+            if ok { Ink::Plain } else { Ink::Error },
+            format_args!("{label:<13}{detail}\n"),
+        );
+    });
+    if let Err(e) = ran {
+        c.styled(Ink::Error, format_args!("{e}\n"));
+    } else if passed {
         c.text(Ink::Prompt, "Sharing checks passed.\n");
     } else {
         c.text(Ink::Error, "Sharing checks failed.\n");

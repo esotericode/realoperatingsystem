@@ -8,7 +8,7 @@ use core::time::Duration;
 use realos::{Key, Keyboard};
 
 // 50 frames a second. The wait sleeps until a key or the next frame.
-const FRAME: Duration = Duration::from_millis(20);
+pub const FRAME: Duration = Duration::from_millis(20);
 
 #[derive(Clone, Copy, Default)]
 struct Star {

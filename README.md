@@ -10,10 +10,10 @@ send work to each processor that passes its startup checks.
 Write a note, type `sky` to see the mountain observatory or try `flight`
 to fly through the stars. The shell and editor still run inside the kernel.
 
-**Latest Dell test — `v0.1.6-b0023`.** The Latitude 5520 booted from USB,
-and the owner reported that `shutdown` powered it off. The earlier b0022
-test confirmed responsive typing, comfortable text, file edits, directories
-and `reboot`. See the [hardware record](docs/DESIGN.md#hardware-record).
+**Latest Dell test — `v0.2.1-b0053`.** The owner reported that all
+tests passed on the Latitude 5520, including the input test. See the
+[hardware record](docs/DESIGN.md#hardware-record) for this run and
+earlier USB boot, editing, restart and shutdown results.
 
 **New in `v0.2.1-b0053`.** Run `selftest` from the normal shell for a
 [hardware report](docs/DESIGN.md#hardware-self-test) you can capture in
@@ -25,8 +25,7 @@ doesn't write to storage.
 On the normal shell path, idle CPUs sleep until they have work. The
 boot CPU also wakes for keys and deadlines. `acpi` reports the timer
 and interrupt counts, and `cpu` explains how the kernel measured time.
-The [next Dell test](docs/ROADMAP.md#pending-hardware-session) will
-check the laptop's clock, timer and cores.
+See [how to repeat the Dell test](docs/ROADMAP.md#dell-hardware-test).
 
 On the Dell, the shell, editor and files run entirely in RAM. **Files last
 for one boot.** In QEMU, `make disk-run` adds a virtual NVMe data disk, and

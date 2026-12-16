@@ -116,6 +116,7 @@ explains how to match a report, source commit, image and kernel ELF.
 | **v0.1.1-b0003** · `60a64608ca81b4e5` | The owner reported a successful USB boot and success with everything they tried. This is the working baseline, tagged at `1bc8cdf` in the original local history. The owner did not itemize the commands or interrupt mode tested. |
 | **v0.1.5-b0022** · `b6edff57a104614f` | The December 15, 2026 USB test reached the hardware report and interactive shell. The owner confirmed a successful reboot. Shutdown returned to the prompt. |
 | **v0.1.6-b0023** · `f186a11c870b885c` | The owner ran `shutdown` from USB and reported that the laptop appeared to power off. This is the first Dell test of the S5 register writes. No photos or `Power off` line were recorded. |
+| **v0.2.1-b0053** · `8ee6a300e1fa4b75` | On December 16, 2026, the owner reported that all tests passed on the Latitude 5520, including the input test. The build and ID match the image supplied for the [hardware test](ROADMAP.md#dell-hardware-test). The menu entry and individual readings were not recorded. |
 
 **Owner feedback on b0022.** Editing files, creating directories and
 removing items worked in a brief trial. The owner especially liked the
@@ -296,7 +297,8 @@ one second for its precision plus the observed separation of commands.
 Exercise both references. Remove the PIT from the PIC shell to check the
 boot timeout and remove both references to check the report.
 See the [hardware sources](REFERENCES.md#processor-startup-and-timekeeping).
-Physical calibration still needs a Dell test.
+The owner reported a [passing Dell test](#hardware-record) on b0053.
+The selected calibration source and rate were not recorded.
 
 ## Interrupt delivery
 
@@ -438,8 +440,8 @@ deadline, so every other guest uses the one-shot timer. `make usb-test`
 repeats the idle and flight checks with eight CPUs and flies on the PIC
 shell, whose PIT still ticks. `make crash-test` masks the local timer
 after the commit to check its report and boots the PIC shell without a
-PIT. The smoke suite also boots in xAPIC mode. The Dell's timer remains
-untested.
+PIT. The smoke suite also boots in xAPIC mode. The [b0053 Dell test](#hardware-record)
+passed according to the owner. The timer mode and counts are unknown.
 
 ## Sharing
 
@@ -789,13 +791,14 @@ reason. The fourth simulates a busy xAPIC command register for CPU 1 and
 masks CPU 2's timer. Both stay offline and CPUs 0 and 3 still pass the
 sharing checks. Fault injection is compiled out of the regular image.
 
-Untested: firmware that locks x2APIC, a CPU that never arrives, a CPU
-whose timer fails and the Dell's processors.
+The owner reported that the [b0053 Dell test](#hardware-record) passed.
+The exact CPU and wakeup counts are unknown. Hardware cases still to
+test include locked x2APIC, a CPU that never arrives and a failed timer.
 
 ## Hardware self-test
 
 The normal shell's `selftest` combines the checks needed for the
-[next Dell session](ROADMAP.md#pending-hardware-session). The USB menu's
+[Dell hardware test](ROADMAP.md#dell-hardware-test). The USB menu's
 default hardware check still works before keyboard and timer setup.
 The shell command needs both. It has no disk handle, never changes the
 firmware clock and never triggers a fault on purpose. The crash and

@@ -16,7 +16,9 @@ lock](DESIGN.md#sharing). The boot CPU [checks each processor](DESIGN.md#process
 before admitting it to work. Idle CPUs halt and wake on demand. A
 crash reporter sends NMIs to stop the others. `cpus` shows each CPU's
 state. The [hardware self-test](DESIGN.md#hardware-self-test) checks
-processor startup, timers, memory and keyboard wake in one run.
+processor startup, timers, memory and keyboard wake in one run. The
+owner reported that [b0053 passed on the Dell](#dell-hardware-test),
+including the input test.
 
 RealOS boots through UEFI and Limine. The shell,
 editor and drivers run on the boot CPU in the kernel. QEMU can save a
@@ -86,14 +88,14 @@ threads are busy. Run the [full suites](../AGENTS.md#verify-the-change).
 
 ## v0.3.0 Time and multiple cores
 
-1. **Clock.** [Done in QEMU](#single-cpu-clock). Check the Dell's selected
-   rate and source during the [next hardware session](#pending-hardware-session).
-2. **Deadline timers.** [Done in QEMU](#deadline-timers). Check the Dell's
-   wake timer during the [next hardware session](#pending-hardware-session).
+1. **Clock.** [Done in QEMU](#single-cpu-clock). Compare elapsed time
+   with the firmware clock through idle in `selftest`.
+2. **Deadline timers.** [Done in QEMU](#deadline-timers). Check timer
+   delivery and idle interrupt counts in `selftest`.
 3. **Make sharing safe.** [Done in QEMU](#safe-sharing). Step 4 runs
    the same rules on several CPUs.
-4. **Bring up processors.** [Done in QEMU](#processors). Check the
-   Dell's CPUs during the [next hardware session](#pending-hardware-session).
+4. **Bring up processors.** [Done in QEMU](#processors). The
+   [Dell hardware test](#dell-hardware-test) covers steps 1–4.
 
 ## v0.4.0 Scheduling and events
 
@@ -270,10 +272,13 @@ The following approach is provisional.
   whose code has changed without failing the build, so refreshing the
   commentary stays a deliberate task.
 
-## Pending hardware session
+## Dell hardware test
 
-Use `v0.2.1-b0053`, displayed kernel ID `8ee6a300e1fa4b75`. The last
-confirmed Dell test remains b0023. Files still live in RAM for one boot.
+The owner reported that all tests passed on the Latitude 5520, including
+input, for `v0.2.1-b0053`. See the [hardware record](DESIGN.md#hardware-record)
+for the build ID and evidence. The next task is [threads](#next-task).
+
+### Repeating the test
 
 1. Boot the USB stick with F12. On the RealOS menu, press Down once and
    Enter within five seconds for **RealOS shell**. The default hardware
@@ -368,7 +373,7 @@ Build b0051 passed 154 regular host tests, formatting, Clippy, smoke,
 21 crash cases, four [multicore fault cases](DESIGN.md#evidence-3) and
 all USB entries in QEMU. An additional 14-CPU KVM guest ran `cpus test`
 three times in one boot. It completed all 3,900 wakeups and reported
-7 KiB of live heap before and after each run. The Dell test is pending.
+7 KiB of live heap before and after each run.
 
 Build b0053 adds `selftest` to the shell. It passed 159 regular host
 tests (two optional data replays ignored), formatting, Clippy, smoke,
@@ -396,16 +401,14 @@ and the CMOS and PCI port pairs. With one CPU online, a held lock panics
 instead of spinning forever. The first CPU to fail is elected to report
 before it uses the shared reporter stack. Any other CPU stops, and the
 reporter waits a bounded time for them. A doorbell lets a CPU sleep
-until another CPU publishes an event. Step 4's idle CPUs will be its
-first users.
+until another CPU publishes an event. Step 4's idle CPUs use it to wake for work.
 
 Build `v0.2.1-b0042` passed 147 regular host tests, formatting, Clippy,
 smoke, 19 crash cases and all USB entries. The new host tests cover
 contention, simultaneous allocations, an interrupt on the same CPU, crash
 elections, a CPU that never stops and wakeups between CPUs. The new crash
 case shows that a failure after a completed report stops its CPU without
-a second report. Nothing visible changed, so the [pending hardware
-session](#pending-hardware-session) still uses b0040.
+a second report.
 
 ### Deadline timers
 

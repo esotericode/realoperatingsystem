@@ -340,8 +340,9 @@ and matching symbols as the workspace expands to include applications.
 | --- | --- | --- |
 | UEFI, Limine and one kernel ELF | Keep. Plan processor handoff and retain boot module data safely. | v0.3 and v0.5 |
 | TSC clock and local APIC deadline wakeups | Keep. Give each CPU its own timer and validate TSC agreement before CPU migration. The periodic PIT remains only on the PIC diagnostic path. | v0.3 |
-| Single-CPU wait that masks interrupts and halts | Keep its rule: register the wakeup under the lock, then sleep and check again. Blocking becomes a scheduler call, and arming adds to a per-CPU timer queue. | v0.4 |
-| Single-CPU descriptors, heap, frame allocation and crash path | Keep tested logic. Protect shared state and add per-CPU stacks and reporting. | Before simultaneous CPU access in v0.3 |
+| Single-CPU wait that masks interrupts and halts | Keep its rule: register the wakeup under the lock, then sleep and check again. A doorbell covers producers on other CPUs. Blocking becomes a scheduler call, and arming adds to a per-CPU timer queue. | v0.4 |
+| Single-CPU descriptors and stacks, an owned frame pool and an elected crash reporter | Keep tested logic. Add per-CPU descriptors and stacks, and deliver stop requests to other CPUs. | v0.3 step 4 |
+| Spinlocks that panic on contention with one CPU online | Keep. Record the holder so a CPU taking a lock twice panics with others online. Disable preemption while a lock is held once threads are preemptible. | v0.3 step 4 and v0.4 |
 | Kernel page tables and guards | Keep. Add shared mapping rules, invalidation and process address spaces. | v0.3 through v0.5 |
 | APIC routes, PIC fallback and keyboard queue | Keep diagnostics. Add safe wakeups and device-independent events. | v0.4 through v0.6 |
 | Built-in shell, editor, `sky` and `flight` | Reuse editing and drawing code in programs. Retain a small kernel recovery console. | An experimental editor in v0.5 grows into the everyday tools of v0.6 |

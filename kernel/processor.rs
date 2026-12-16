@@ -23,6 +23,12 @@ pub fn identify() -> Processor {
     Processor::read(&Native)
 }
 
+/// CPUs running kernel code. Only the boot CPU runs until processor
+/// bring-up (roadmap v0.3 step 4) counts the others as they start.
+pub fn online() -> usize {
+    1
+}
+
 fn rdmsr(id: u32) -> u64 {
     let (low, high): (u32, u32);
     // SAFETY: callers pass only architectural MSRs that this processor

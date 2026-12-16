@@ -1,12 +1,13 @@
 //! Boot processor on a PC platform. Only one processor is active. The foreground is the
 //! only consumer of the keyboard queue and IRQ1 is its only producer.
+use crate::sync::{Local, Lock};
 use core::{
     arch::{asm, global_asm},
     fmt,
     sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering::*},
     time::Duration,
 };
-use realos::clock::Instant;
+use realos::{clock::Instant, lock::Cpu};
 
 global_asm!(include_str!("irq.S"));
 
@@ -21,7 +22,6 @@ fn input(port: u16) -> u8 {
     result
 }
 
-pub struct Serial;
 pub fn init_serial() {
     for (r, v) in [
         (1, 0),
@@ -36,20 +36,47 @@ pub fn init_serial() {
     }
 }
 
-impl fmt::Write for Serial {
-    fn write_str(&mut self, s: &str) -> fmt::Result {
-        for byte in s.bytes() {
-            for _ in 0..4096 {
-                let state = input(0x3fd);
-                if state == 0xff {
-                    return Ok(());
-                }
-                if state & 0x20 != 0 {
-                    out(0x3f8, byte);
-                    break;
-                }
+// COM1. Wait for the transmitter before each byte. Absent ports read 0xff.
+fn transmit(s: &str) {
+    for byte in s.bytes() {
+        for _ in 0..4096 {
+            let state = input(0x3fd);
+            if state == 0xff {
+                return;
+            }
+            if state & 0x20 != 0 {
+                out(0x3f8, byte);
+                break;
             }
         }
+    }
+}
+
+// Keeps each record whole when several CPUs log. Held while a slow UART
+// drains, so it leaves interrupts enabled. No handler logs.
+static SERIAL: Lock<()> = Lock::new("Serial", ());
+
+/// Serial output. A formatted record, such as one `writeln!`, is written
+/// under one lock.
+pub struct Serial;
+impl fmt::Write for Serial {
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        let _record = SERIAL.lock();
+        transmit(s);
+        Ok(())
+    }
+    fn write_fmt(&mut self, args: fmt::Arguments<'_>) -> fmt::Result {
+        let _record = SERIAL.lock();
+        fmt::write(&mut RawSerial, args)
+    }
+}
+
+/// Serial output without the lock, for the crash reporter alone. Another
+/// CPU may have stopped while holding it.
+pub struct RawSerial;
+impl fmt::Write for RawSerial {
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        transmit(s);
         Ok(())
     }
 }
@@ -130,8 +157,10 @@ extern "C" fn keyboard_interrupt() {
     }
 }
 
-/// The primitives of realos::wait on the boot CPU. On one CPU, masking
-/// interrupts covers the queue check and the decision to halt.
+/// The primitives of realos::wait on the boot CPU. IRQ1 is routed to the
+/// boot CPU, where the shell also runs, so masking interrupts covers the
+/// queue check and the decision to halt. A producer on another CPU would
+/// need a realos::wait::Doorbell.
 struct BootCpu;
 impl realos::wait::Idle for BootCpu {
     type Event = u8;
@@ -165,22 +194,22 @@ impl realos::wait::Idle for BootCpu {
 /// between interrupts. Without a deadline no timer is armed. Call with
 /// interrupts enabled, which is how the shell always runs.
 pub fn byte(until: Option<Instant>) -> Option<u8> {
-    let flags: u64;
-    // SAFETY: reads RFLAGS, then masks interrupts on this CPU only. Like
-    // the STI below, this is a compiler barrier for the queue accesses.
-    unsafe { asm!("pushfq", "pop {}", "cli", out(reg) flags) }
-    assert!(flags & (1 << 9) != 0, "wait with interrupts masked");
+    // Masking and unmasking are compiler barriers for the queue accesses.
+    assert!(Local::mask(), "wait with interrupts masked");
     let result = realos::wait::next(&mut BootCpu, until);
-    // SAFETY: restores the state found on entry. A timer interrupt raised
-    // before disarm arrives here and only wakes the CPU.
-    unsafe { asm!("sti", options(nostack)) }
+    // A timer interrupt raised before disarm arrives here and only wakes
+    // the CPU.
+    Local::restore(true);
     result
 }
 
 // CMOS RAM index and data ports. Index bit 7 masks NMI on PCs and the
 // index port is often write-only, so keep NMIs enabled, as Linux does.
-// Only the foreground reads the clock, so index and data cannot interleave.
+// The lock keeps each index write with its data read. Only `date` reads
+// the clock today. No handler does.
+static CMOS: Lock<()> = Lock::new("CMOS", ());
 fn cmos(index: u8) -> u8 {
+    let _pair = CMOS.lock();
     out(0x70, index & 0x7f);
     input(0x71)
 }

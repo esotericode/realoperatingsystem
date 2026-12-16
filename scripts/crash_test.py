@@ -21,6 +21,8 @@ CASES = {
     "invalid": ("Invalid instruction    /    vector 6", "could not execute"),
     "early": ("Rust kernel panic", "Console has not started yet", "kernel/crash.rs"),
     "panic": ("Rust kernel panic", "Diagnostic test panic", "kernel/crash.rs"),
+    # The reporter faults after the report. That CPU must stop silently.
+    "second": ("Rust kernel panic", "First of two failures", "kernel/crash.rs"),
     # The local timer is masked after the commit, so its interrupt never comes.
     "silent-timer": ("Rust kernel panic", "No timer interrupt via xAPIC + I/O APIC one-shot",
                      "kernel/hardware.rs"),
@@ -75,6 +77,10 @@ def check_report(case, image, elf, machine, stage, expected, qemu_args=()):
             location = subprocess.check_output(["addr2line", "-e", elf, rip], text=True).strip()
             assert "kernel/crash.rs:" in location, location
             print(f"{case} at {rip} ({location})", flush=True)
+        if case == "second":
+            time.sleep(.5)
+            assert vm.log().count("REALOS HALTED") == 1, vm.log()
+            assert "Invalid instruction" not in vm.log(), vm.log()
         first = vm.pixels(f"crash-{case}")
         assert bytes.fromhex("ff897c") in first[0], "missing crash headline"
         assert bytes.fromhex("ffcc89") in first[1], "missing recovery hint"

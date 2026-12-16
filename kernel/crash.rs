@@ -1,18 +1,39 @@
 //! Terminal error path. No console, heap, locks, input or scheduler required.
+//! The first CPU to fail reports. Any other stops without touching the
+//! shared reporter stack, the display or the serial port.
 use crate::{
     boot, descriptors,
-    hardware::{self, Serial},
+    hardware::{self, RawSerial},
+    processor,
     video::{BG, GOLD, MUTED, Video, WHITE},
 };
 use core::{
     arch::asm,
     fmt::{self, Write},
     panic::PanicInfo,
-    sync::atomic::{AtomicBool, Ordering},
+    time::Duration,
 };
+use realos::stop::Stop;
 
 const RED: u32 = 0xff897c;
-static REPORTING: AtomicBool = AtomicBool::new(false);
+static STOP: Stop = Stop::new();
+// Linux waits up to a second for other CPUs to acknowledge its stop
+// request (native_stop_other_cpus, arch/x86/kernel/smp.c in v6.18).
+const STOP_WAIT: Duration = Duration::from_secs(1);
+
+/// Called with interrupts masked on the failing CPU's entry stack, before
+/// the reporter stack is used. Exactly one CPU gets true.
+#[unsafe(no_mangle)]
+extern "C" fn elect_reporter() -> bool {
+    STOP.elect()
+}
+
+/// A CPU that lost the election runs nothing more.
+#[unsafe(no_mangle)]
+extern "C" fn stop_cpu() -> ! {
+    STOP.acknowledge();
+    hardware::halt()
+}
 
 /// Exact stack constructed by irq.S in 64-bit mode. The CPU pushes RSP
 /// even without a privilege change. We never return through this frame.
@@ -66,7 +87,8 @@ fn reason(vector: u64) -> &'static str {
 }
 
 // The interrupted console may be mid-update. Use a new descriptor for the
-// same device, permanently taking over all framebuffer writes on this CPU.
+// same device, permanently taking over all framebuffer writes. Only the
+// elected reporter gets here, after the other CPUs stop or the wait ends.
 struct Report {
     video: Option<Video>,
     x: usize,
@@ -78,10 +100,14 @@ impl Report {
     fn begin() -> Self {
         // SAFETY: fatal path only. Never return to the interrupted code.
         unsafe { asm!("cli", options(nostack)) };
-        if REPORTING.swap(true, Ordering::AcqRel) {
-            hardware::halt();
-        }
-        let _ = writeln!(Serial, "REALOS HALTED");
+        // Other CPUs learn of the request in step 4 of roadmap v0.3. Until
+        // then none run. Without a clock, none could have started.
+        let limit = crate::clock::uptime().map(|t| t + STOP_WAIT);
+        let missing = STOP.wait(
+            processor::online().saturating_sub(1),
+            || matches!((crate::clock::uptime(), limit), (Some(t), Some(l)) if t < l),
+        );
+        let _ = writeln!(RawSerial, "REALOS HALTED");
         let video = if boot::has_video() {
             // SAFETY: validated at boot and never unmapped or reclaimed.
             let mut v = unsafe { Video::new(boot::framebuffer()) };
@@ -101,10 +127,18 @@ impl Report {
             bold: false,
         };
         r.line(2, RED, true, format_args!("RealOS    /    KERNEL HALTED"));
+        if missing > 0 {
+            r.line(
+                17,
+                GOLD,
+                false,
+                format_args!("{missing} other CPUs did not stop."),
+            );
+        }
         r
     }
     fn line(&mut self, row: usize, color: u32, bold: bool, args: fmt::Arguments<'_>) {
-        let _ = writeln!(Serial, "{args}");
+        let _ = writeln!(RawSerial, "{args}");
         if let Some(v) = &self.video {
             self.x = v.w / 18;
             self.y = row * v.ch;
@@ -137,7 +171,13 @@ impl Report {
             false,
             format_args!("Photograph this screen before restarting."),
         );
-        let _ = writeln!(Serial, "REPORT COMPLETE");
+        let _ = writeln!(RawSerial, "REPORT COMPLETE");
+        // A disposable VM checks that a later failure only stops its CPU.
+        #[cfg(feature = "fault-tests")]
+        if boot::arguments() == "second" {
+            // SAFETY: the reporter never returns to any interrupted code.
+            unsafe { asm!("ud2", options(noreturn)) }
+        }
         hardware::halt()
     }
 }
@@ -287,10 +327,16 @@ extern "C" fn fatal_exception(f: &Frame) -> ! {
 
 #[panic_handler]
 fn panic(info: &PanicInfo) -> ! {
+    // SAFETY: this CPU never runs the interrupted code again.
+    unsafe { asm!("cli", options(nostack)) };
+    if !elect_reporter() {
+        stop_cpu();
+    }
     // SAFETY: preserve the PanicInfo and all its backing data on the old
-    // stack. The dedicated, 16-byte-aligned reporter stack is never freed.
+    // stack. The dedicated, 16-byte-aligned reporter stack is never freed,
+    // and only the elected reporter uses it.
     unsafe {
-        asm!("cli", "lea rsp, [rip + emergency_stack_top]", "call {report}", "ud2",
+        asm!("lea rsp, [rip + emergency_stack_top]", "call {report}", "ud2",
              report = sym panic_report, in("rdi") info, options(noreturn));
     }
 }
@@ -333,6 +379,8 @@ pub fn test_early_panic() {
 pub fn exercise() {
     match boot::arguments().as_bytes() {
         b"panic" => panic!("Diagnostic test panic"),
+        // The report then faults. The fault must lose the election.
+        b"second" => panic!("First of two failures"),
         // SAFETY: terminal CPU exception tests, only in disposable guests.
         b"invalid" => unsafe { asm!("ud2", options(noreturn)) },
         b"page" | b"double" => unsafe {

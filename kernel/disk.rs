@@ -8,6 +8,7 @@
 use crate::{
     hardware::{self, Serial},
     memory::Memory,
+    sync::Lock,
 };
 use core::{
     arch::asm,
@@ -36,7 +37,9 @@ const COMMAND_TIMEOUT: Duration = Duration::from_secs(5);
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 
 // PCI configuration mechanism #1 (PCI Local Bus 3.0, section 3.2.2.3.2).
-// Ring 0 on a PC. Only the foreground uses ports 0xcf8 and 0xcfc.
+// Ring 0 on a PC. The lock keeps each address write with its data access.
+// Only the storage code configures devices today. No handler does.
+static CONFIG: Lock<()> = Lock::new("PCI configuration", ());
 struct Ports;
 fn select(at: Address, offset: u8) {
     let address = 0x8000_0000
@@ -51,6 +54,7 @@ fn select(at: Address, offset: u8) {
 }
 impl Config for Ports {
     fn read(&mut self, at: Address, offset: u8) -> u32 {
+        let _pair = CONFIG.lock();
         select(at, offset);
         let value: u32;
         // SAFETY: the configuration data port selected above.
@@ -60,6 +64,7 @@ impl Config for Ports {
         value
     }
     fn write(&mut self, at: Address, offset: u8, value: u32) {
+        let _pair = CONFIG.lock();
         select(at, offset);
         // SAFETY: as above. Callers write only the command register.
         unsafe {

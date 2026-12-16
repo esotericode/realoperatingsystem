@@ -30,7 +30,7 @@ on the kernel heap and live in directories. `make drive-run` shows RealOS
 reading a virtual drive's partition table without writing to it.
 
 **Where we're going.** The [roadmap](docs/ROADMAP.md) continues with
-safe use of multiple cores and scheduling. The first
+starting the other processor cores and scheduling. The first
 [protected programs](docs/ARCHITECTURE.md#programs-and-the-system-interface)
 will load from memory so we can try them before choosing a filesystem.
 An early test will run the editor, a calculation and a moving star field
@@ -264,10 +264,10 @@ make -j1 check smoke crash-test usb-test
 | `make usb-image` | Build and check a 128 MiB GPT image with a FAT32 EFI system partition at `target/RealOS-v*.raw`. |
 | `make usb-run` | Boot this image through an emulated xHCI controller in QEMU. |
 | `make usb-test` | Test the report and normal shell with eight virtual CPUs, the PIC shell with one, polled input with HPET and PIT removed, and the report with neither timer nor keyboard. Both shells fly without typing, and the normal shell arms no timer while idle. |
-| `make test` | Run processor, clock, wake timer, wait, ACPI, frame allocator, heap, paging, keyboard, path, file, editor, PCI, NVMe, partition table and disk format tests on the host. |
+| `make test` | Run processor, clock, wake timer, wait, lock, crash election, ACPI, frame allocator, heap, paging, keyboard, path, file, editor, PCI, NVMe, partition table and disk format tests on the host. |
 | `make check` | Run those tests, Rust formatting checks and Clippy on host and kernel code. |
 | `make smoke` | Exercise the shell, hardware probes, files and directories, including a note larger than 4 KiB, through QEMU keyboard events, screen captures and the serial log. Compare elapsed time to the host on HPET and PIT boots. Check that an idle prompt arms no timer, boot without a PIT and try the TSC deadline under KVM when `/dev/kvm` is available. Test the calendar clock around leap-day midnight. Restart the guest four times in two machines and check each fresh session. Power off q35 and i440fx guests from firmware ACPI mode and from legacy mode. Then run the cold-boot test on a disposable NVMe disk in separate QEMU processes. It covers failed writes, damaged saves and disks RealOS must leave alone. Finally, list the partitions of four read-only drives beside a data disk and check that none changed. |
-| `make crash-test` | Check 18 failure cases in disposable VMs, including a missing TSC, unavailable calibration, a silent local timer, a PIC shell without a PIT, stack overflow and a double fault. Requires GNU addr2line, nm and readelf. |
+| `make crash-test` | Check 19 failure cases in disposable VMs, including a missing TSC, unavailable calibration, a silent local timer, a PIC shell without a PIT, stack overflow, a double fault and a second failure after a report. Requires GNU addr2line, nm and readelf. |
 
 The ordinary image requests 1280×720. `RESOLUTION` changes this request
 only for the ordinary image. [scripts/qemu](scripts/qemu) accepts `ACCEL`,
@@ -317,6 +317,9 @@ REALOS_USB=1 REALOS_IMAGE=target/RealOS-v0.2.1-b0040.raw scripts/qemu -serial st
   and decodes clock readings. `src/wait.rs` sleeps until a key or a
   deadline without losing a wakeup. No timer runs while the prompt waits
   for a key. The PIT ticks only on the legacy PIC path.
+- `src/lock.rs` provides the spinlocks that guard the heap, serial output
+  and device port pairs. `src/stop.rs` elects one CPU to report a crash
+  and bounds its wait for the others. See [sharing](docs/DESIGN.md#sharing).
 - `src/i8042.rs` handles the keyboard controller handshake.
   `src/keyboard.rs` decodes scan codes in the foreground.
 - `src/power.rs` chooses a restart method. `src/aml.rs` reads the `\_S5`

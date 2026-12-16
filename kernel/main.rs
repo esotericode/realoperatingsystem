@@ -21,6 +21,7 @@ mod power;
 mod processor;
 mod scene;
 mod storage;
+mod sync;
 mod video;
 
 use console::{Console, Ink};

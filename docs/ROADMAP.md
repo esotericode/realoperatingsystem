@@ -1,17 +1,18 @@
 # RealOS roadmap
 
-**Next task — [Make sharing safe](#next-task).**
+**Next task — [Bring up processors](#next-task).**
 The first major demonstration is three independent
 programs sharing the machine. We should be able to type in the editor,
 see stars move and stop a calculation without losing the draft.
 
 ## Where RealOS stands
 
-**v0.3 steps 1 and 2 work in QEMU.** The [boot clock](DESIGN.md#clock)
+**v0.3 steps 1 to 3 work in QEMU.** The [boot clock](DESIGN.md#clock)
 supplies elapsed time for `uptime`, animation and driver deadlines. `cpu`
 explains the selected rate. The local APIC timer [wakes the CPU](DESIGN.md#waiting)
 only for a deadline, so an idle prompt arms no timer. `acpi` names the
-timer and counts its interrupts.
+timer and counts its interrupts. Shared kernel state has an [owner or a
+lock](DESIGN.md#sharing), and one CPU reports a crash while any others stop.
 
 RealOS boots through UEFI and Limine. The shell,
 editor and drivers run on a single CPU in the kernel. QEMU can save a
@@ -54,38 +55,34 @@ start as soon as the relevant driver interfaces exist.
 
 ## Next task
 
-**Step 3. Make sharing safe.** Today one CPU and masked interrupts
-protect all kernel state implicitly. Before a second CPU or a preemptible
-thread can touch a resource, give it an explicit owner or a lock with a
-recorded order. Follow the [concurrency rules](ARCHITECTURE.md#concurrency).
+**Step 4. Bring up processors.** Only the boot CPU runs today. Start the
+others, give each its own state and make each complete identifiable work.
+Keep the one-CPU path and the early USB report independent of this.
 
-- List the shared state and who touches it. Start with the [heap's
-  reentry flag](../kernel/heap.rs), the frame pool and page tables in
-  [memory](../kernel/memory.rs), the [keyboard queue and wait](../kernel/hardware.rs),
-  the CMOS index and data ports, the [PCI configuration ports](../kernel/disk.rs),
-  serial output, the framebuffer, the descriptor tables and the
-  [crash reporter](../kernel/crash.rs) with its stacks. Note which
-  interrupt handlers reach each one and whether it needs a lock,
-  per-CPU copies or a single owning thread. Record the answer beside the
-  code and in the design notes.
-- Prefer an owner where one is natural, such as the console owning the
-  display. Where a lock is needed, use a short spinlock. If an interrupt
-  on the same CPU can take it, save and disable local interrupts first
-  and restore the previous state afterward. Write down the lock order.
-- Elect one crash reporter. Ask other CPUs to stop and bound the wait for
-  them, so a second failure cannot interleave its report. Keep the
-  reporter free of normal locks and the allocator.
-- Keep the [wait loop's](../src/wait.rs) rule. Check readiness and
-  register the wakeup under the lock, then sleep and check again. Decide
-  what replaces masked interrupts once another CPU can produce events.
-  Keep IRQ work bounded.
+- Start with the [processor startup plan](ARCHITECTURE.md#processor-startup),
+  Limine's multiprocessor request in [boot](../kernel/boot.rs) and the
+  read-only loader mappings in [paging](../kernel/memory/paging.rs). Write
+  each CPU's entry pointer through a narrow writable mapping. Publish the
+  CPU's prepared state before releasing it, and reserve memory that parked
+  CPUs still use.
+- Give each CPU its own GDT, TSS, kernel stack and interrupt stacks with
+  guards. The boot CPU allocates them before release, as the [sharing
+  table](DESIGN.md#sharing) requires. Add a per-CPU block that holds the
+  CPU's number. Count online CPUs in [processor::online](../kernel/processor.rs)
+  and record each lock's holder in [src/lock.rs](../src/lock.rs).
+- Enable each CPU's local APIC and timer. Let an idle CPU halt on a
+  [doorbell](../src/wait.rs) and wake it with an IPI. Deliver crash stop
+  requests by NMI, so that [the reporter](DESIGN.md#crash-reports) hears
+  from every CPU or reports the ones that did not stop.
+- Distinguish detected, online and idle CPUs in a report. Keep the
+  hardware report and the PIC diagnostic path on one CPU.
 
-**Evidence.** Model these on the host: simultaneous allocations, lock
-contention, an interrupt on the same CPU taking a held lock, a producer
-racing a sleeping consumer and a reporter that never gets an
-acknowledgment. Run the [full suites](../AGENTS.md#verify-the-change) to
-show that the single-CPU behavior is unchanged. Step 4 repeats the
-multi-CPU cases on real CPUs.
+**Evidence.** Boot QEMU with one, two and eight CPUs. Each online CPU
+completes work tagged with its number. An idle CPU wakes on an IPI. A
+clock reading on one CPU never precedes a reading already observed on
+another. A crash on one CPU stops the others, and a CPU that ignores the
+request is reported. Repeat the [host lock tests](DESIGN.md#evidence-2)
+on real CPUs where they apply. Run the [full suites](../AGENTS.md#verify-the-change).
 
 ## v0.3.0 Time and multiple cores
 
@@ -93,14 +90,8 @@ multi-CPU cases on real CPUs.
    rate and source during the [next hardware session](#pending-hardware-session).
 2. **Deadline timers.** [Done in QEMU](#deadline-timers). Check the Dell's
    wake timer during the [next hardware session](#pending-hardware-session).
-3. **Make sharing safe.** Apply the [concurrency rules](ARCHITECTURE.md#concurrency)
-   before sharing a resource. Review the [heap reentry check](../kernel/heap.rs),
-   frame and page-table ownership, [keyboard queue](../kernel/hardware.rs),
-   CMOS and PCI port pairs, serial output, display and [fault stacks](../kernel/irq.S).
-   Record the owner or lock order for each. Keep IRQ work bounded.
-   Exercise simultaneous allocations, contention, wakeup races and a
-   reporter that cannot get an acknowledgment. Use host models until
-   step 4 can run these tests on multiple CPUs.
+3. **Make sharing safe.** [Done in QEMU](#safe-sharing). Step 4 runs
+   the same rules on several CPUs.
 4. **Bring up processors.** Validate the [Limine handoff](ARCHITECTURE.md#processor-startup)
    against the page-table switch. Establish per-CPU state, interrupt
    stacks, timers and a bounded panic stop protocol. Distinguish detected,
@@ -339,6 +330,25 @@ Done in QEMU after v0.2.0. The NVMe driver has a
 submission, and `disk` lists GPT partitions at 512 and 4,096 bytes per
 sector. `make smoke` checks four drives byte for byte. The
 [first physical read](#v070-storage) brings the same listing to the Dell's SSD.
+
+### Safe sharing
+
+Every piece of shared kernel state now has an owner or a lock, listed in
+[sharing](DESIGN.md#sharing). Spinlocks guard the heap, serial records
+and the CMOS and PCI port pairs. With one CPU online, a held lock panics
+instead of spinning forever. The first CPU to fail is elected to report
+before it uses the shared reporter stack. Any other CPU stops, and the
+reporter waits a bounded time for them. A doorbell lets a CPU sleep
+until another CPU publishes an event. Step 4's idle CPUs will be its
+first users.
+
+Build `v0.2.1-b0042` passed 147 regular host tests, formatting, Clippy,
+smoke, 19 crash cases and all USB entries. The new host tests cover
+contention, simultaneous allocations, an interrupt on the same CPU, crash
+elections, a CPU that never stops and wakeups between CPUs. The new crash
+case shows that a failure after a completed report stops its CPU without
+a second report. Nothing visible changed, so the [pending hardware
+session](#pending-hardware-session) still uses b0040.
 
 ### Deadline timers
 

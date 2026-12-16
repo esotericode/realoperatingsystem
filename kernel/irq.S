@@ -87,9 +87,19 @@ capture:
     push rax
     mov rax, cr2
     push rax
-    mov rdi, rsp
+    // Elect on the entry stack, below the frame, because only one CPU may
+    // use the reporter stack. RBX is callee-saved and already in the frame.
+    mov rbx, rsp
+    and rsp, -16
+    call elect_reporter
+    test al, al
+    jz 1f
+    mov rdi, rbx
     lea rsp, [rip + emergency_stack_top]
     call fatal_exception
+    ud2
+1:
+    call stop_cpu
     ud2
 
 .global spurious

@@ -43,6 +43,8 @@ programs and a driver model, and which of today's choices are stopgaps.
   the local APIC timer at each deadline. Keep the legacy PIC and its
   periodic PIT for diagnosis on compatible hardware. Queue input, then
   decode it, run commands and draw in the foreground. Sleep between events.
+- **Sharing.** Give every piece of shared kernel state an owner or a lock
+  before a second CPU or thread can reach it. See [sharing](#sharing).
 - **Storage.** Keep files in RAM unless a [data disk](#data-disk) holds a
   RealOS volume. Write each change through to the disk before reporting it.
   Never write to a disk RealOS does not recognize.
@@ -197,7 +199,7 @@ spaces participate in this transition. The heap is mapped afterwards.
 Seven unmapped pages border six stacks, with neighbors sharing one guard.
 Separate 32 KiB stacks receive double faults, page faults, NMIs and machine
 checks via the CPU interrupt stack table. A sixth stack runs the final
-reporter. Guards become active at the root switch and catch accesses to the
+reporter. Only the CPU [elected to report](#crash-reports) switches to it. Guards become active at the root switch and catch accesses to the
 guard pages. A jump over an entire guard can still corrupt adjacent memory.
 
 ## Clock
@@ -426,6 +428,130 @@ after the commit to check its report and boots the PIC shell without a
 PIT. Firmware that leaves x2APIC enabled and the Dell's timer remain
 untested.
 
+## Sharing
+
+One CPU runs RealOS today, but [processor bring-up](ROADMAP.md#next-task)
+will let other CPUs run kernel code. Each piece of shared state therefore
+has an owner or a lock, recorded here and beside the code, following the
+[concurrency rules](ARCHITECTURE.md#concurrency). An owner is preferred
+where one is natural. Rust's borrow rules then enforce it.
+
+| State | Reached by | Protection | Changes when |
+| --- | --- | --- | --- |
+| [Kernel heap](#kernel-heap) | Any code outside interrupt handlers | `Lock` | |
+| Frame pool and page tables | The shell, through `&mut Memory` | Owner | Other CPUs start. The boot CPU allocates their stacks first. While they run, mappings may only be added. Removing or restricting one needs a TLB shootdown |
+| Serial port | Any code outside interrupt handlers | `Lock` for each record. The crash reporter bypasses it | |
+| CMOS index and data | `date` | `Lock` for each access pair | |
+| PCI configuration ports | Storage | `Lock` for each access | |
+| Keyboard queue | IRQ1 produces and the shell consumes, both on the boot CPU | One producer and one consumer. Masked interrupts while [waiting](#waiting) | The consumer can run on another CPU. Use a [doorbell](#waking-another-cpu) |
+| Keyboard controller ports | Setup, then IRQ1. Restart writes one command | Owner: IRQ1 after setup. The restart command reads nothing back | |
+| Framebuffer | The console, lent to `flight` | Owner. The crash reporter takes over | A compositor owns it |
+| Local APIC timer | The boot CPU's waits | Per-CPU registers. Mode and rate are written before use | Each CPU gets its own timer |
+| I/O APIC, PIC and PIT | Interrupt setup with interrupts masked. Handlers acknowledge the PIC | Boot setup | Drivers change routes at run time |
+| Descriptor tables | The boot CPU at entry | Written once, then read-only | Each CPU gets its own GDT and TSS. The IDT stays shared |
+| Entry and interrupt stacks | The boot CPU | Per CPU | Each CPU gets its own, with guards |
+| Reporter stack | The elected reporter | [Election](#crash-reports) before use | |
+| Clock | Any context | Published once. Readers keep an atomic maximum | Step 4 checks that CPUs agree |
+| Crash state | Failing CPUs | Atomics | Step 4 delivers stop requests |
+| Data disk and files | Storage, held by the shell | Owner | Driver threads |
+| Power and reset ports | `shutdown` and `reboot` | Owner | Other CPUs stop first |
+| Boot stage, interrupt and overflow counts | Boot, handlers and reports | Atomics | |
+
+The HPET and PIT channel 2 serve calibration on the boot CPU only, before
+interrupts start.
+
+### Locks
+
+[src/lock.rs](../src/lock.rs) provides a spinlock that owns its value
+and lends it through a guard. `Lock` leaves interrupts alone. It suits
+state no interrupt handler touches. `IrqLock` masks local interrupts
+before it takes the lock and restores the previous state on release, for
+state a handler on the same CPU may take. Every kernel lock today is a
+`Lock`, because handlers only count, acknowledge and queue one byte. The
+first `IrqLock` users will be wakeups sent from interrupt handlers.
+
+Once threads are preemptible in v0.4, holding any lock will also disable
+preemption, so a holder cannot be switched out while others spin.
+
+A lock that is held when no other CPU is online can only be held by this
+CPU, by code that a handler interrupted or by a holder taking it again.
+Spinning would never end, so the lock panics at the caller with the
+lock's name. With several CPUs online it spins. Step 4 will record the
+holder so that taking a lock twice still panics.
+
+Holders never wait for input or sleep. The keyboard wait asserts that
+interrupts are enabled, which catches `IrqLock` holders but not `Lock`
+holders. Port-pair locks cover one access, not a whole reading. The date
+still comes from two identical snapshots.
+
+The serial lock covers one formatted record, so lines from different
+CPUs stay whole. A real UART sends about one byte every 87 µs at
+115,200 baud, so a record can hold the lock for milliseconds. It leaves
+interrupts enabled so typing still reaches the queue.
+
+Lock order: the serial lock may be held while the heap lock is taken,
+because formatting a record may allocate. The heap, CMOS and PCI
+configuration locks are leaves. Nothing is locked while one is held.
+
+### Crash reports
+
+The first CPU to fail reports. [src/stop.rs](../src/stop.rs) elects it
+with one atomic swap before anything uses the single reporter stack. A
+panic elects on the panicking stack. An exception elects on its entry
+stack, below the saved frame. Every other failing CPU acknowledges and
+halts with interrupts masked. A second failure can therefore never
+interleave its report with the first, as with `panic_cpu` in Linux
+[panic.c](https://github.com/torvalds/linux/blob/v6.18/kernel/panic.c#L301-L316).
+
+The reporter then waits for the other online CPUs to acknowledge, for up
+to a second, as Linux's
+[native_stop_other_cpus](https://github.com/torvalds/linux/blob/v6.18/arch/x86/kernel/smp.c#L149-L242)
+does. It reports how many did not stop. It takes no locks, because a
+stopped CPU may hold one. It writes serial output directly, draws on a
+new framebuffer descriptor, never allocates and reads the clock through
+atomics. Without a clock no other CPU can have started, and the wait ends
+at once. Today only the boot CPU runs, so there is nothing to wait for.
+Step 4 will deliver the request. A CPU spinning with interrupts masked
+can only be stopped by an NMI, as in Linux. A reporter that fails again
+stops its own CPU, and its report stays incomplete.
+
+### Waking another CPU
+
+Masking interrupts only holds off producers on the waiting CPU. When an
+event can come from another CPU, the waiter needs a
+[doorbell](../src/wait.rs). The waiter announces itself before its last
+check for an event. The producer publishes, then rings, which returns the
+CPU to interrupt if one may be halted. A sequentially consistent fence
+orders each side's two steps, so either the check sees the event or the
+producer sees the waiter. Interrupts stay masked from the check to
+`sti; hlt`, so a wakeup that arrives first still ends the halt.
+
+The keyboard wait keeps masking, because IRQ1 is routed to the boot CPU,
+where the shell runs. Step 4's idle CPUs will be the doorbell's first
+users. Threads in v0.4 will block by the same rule.
+
+### Evidence
+
+Host tests run eight threads that take a lock 20,000 times each and an
+allocator shared by eight threads, which mark every granule they receive.
+A simulated CPU shows that `IrqLock` defers a handler until release and
+that `Lock` panics when a handler takes it. In each of 200 rounds, eight
+simultaneous failures elect one reporter and every other CPU stops. A
+CPU that never stops is reported once the wait ends. A model of two CPUs
+runs all 65,536 schedules with the real doorbell and always delivers the
+event. Checking before announcing loses a wakeup in that model. Two
+threads exchange 20,000 events, parking as a halt and unparking as the
+wakeup interrupt. Seven deliberate bugs each fail a test, and none hangs:
+no exclusion, an `IrqLock` that leaves interrupts enabled, every failure
+reporting, an unbounded wait, a lost acknowledgment, a doorbell that never
+rings and a waiter that never announces itself.
+
+In QEMU, `make crash-test` faults after a completed report. That CPU
+stops without a second report and the screen stays unchanged. If every
+failure won the election, the fault would draw its own report and the
+case would fail. The full suites show unchanged single-CPU behavior.
+Contention between real CPUs waits for step 4.
+
 ## Latitude 5520 keyboard handoff
 
 On this Dell, Linux identifies a translated PS/2 keyboard on IRQ1 with
@@ -630,10 +756,11 @@ The bitmap of a 64 MiB window takes 512 KiB.
 The bookkeeping is safe Rust that never touches the memory it describes,
 so host tests cover alignment, exhaustion, reuse, in-place resizing and
 20,000 random operations against a model. The only unsafe code is the
-[GlobalAlloc adapter](../kernel/heap.rs). One CPU runs RealOS, and only the
-foreground allocates. Interrupt handlers do bounded work and must never
-allocate. A busy flag turns any reentry into a panic before a second
-reference to the allocator state can exist. The crash reporter never
+[GlobalAlloc adapter](../kernel/heap.rs). A [lock](#locks) guards the
+arena. Interrupt handlers do bounded work and must never allocate, so the
+lock leaves interrupts enabled. A handler that tried would find the lock
+held by the code it interrupted. With one CPU online, the lock then
+panics instead of spinning forever. The crash reporter never
 allocates, so it still works when the heap is full or corrupt. An
 infallible allocation that fails ends in that report. Code that can run
 out of memory in normal use, such as the editor, must use fallible

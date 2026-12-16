@@ -3,11 +3,10 @@
 //! realos::heap. The window starts with the arena's bitmap, and unmapped
 //! pages on both sides turn overruns into page faults. The crash reporter
 //! never allocates, so it keeps working when the heap is full or corrupt.
+use crate::sync::Lock;
 use core::{
     alloc::{GlobalAlloc, Layout},
-    cell::UnsafeCell,
     ptr,
-    sync::atomic::{AtomicBool, Ordering},
 };
 use realos::{
     frames::PAGE,
@@ -21,34 +20,18 @@ struct Installed {
     end: usize,
 }
 
-struct Heap {
-    busy: AtomicBool,
-    state: UnsafeCell<Option<Installed>>,
-}
-
-// SAFETY: there is one CPU. Only the foreground allocates; interrupt
-// handlers do bounded work and must never allocate. `busy` turns a
-// violation, or any reentry, into a panic before a second reference to
-// the state exists.
-unsafe impl Sync for Heap {}
+// Any CPU or thread may allocate. Interrupt handlers never do, so the
+// lock leaves interrupts enabled. A handler that tried would find the lock
+// held by the code it interrupted, and with one CPU online the lock
+// panics instead of spinning. Nothing is locked while it is held.
+struct Heap(Lock<Option<Installed>>);
 
 #[global_allocator]
-static HEAP: Heap = Heap {
-    busy: AtomicBool::new(false),
-    state: UnsafeCell::new(None),
-};
+static HEAP: Heap = Heap(Lock::new("Kernel heap", None));
 
 impl Heap {
     fn with<R>(&self, f: impl FnOnce(&mut Option<Installed>) -> R) -> R {
-        let reentered = self.busy.swap(true, Ordering::Acquire);
-        assert!(
-            !reentered,
-            "Kernel heap reentered. Interrupt handlers must not allocate."
-        );
-        // SAFETY: the flag makes this the only reference until it clears.
-        let result = f(unsafe { &mut *self.state.get() });
-        self.busy.store(false, Ordering::Release);
-        result
+        f(&mut self.0.lock())
     }
 }
 

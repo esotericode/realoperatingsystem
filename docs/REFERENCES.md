@@ -146,6 +146,18 @@ These references cover the [boot clock](DESIGN.md#clock) and [processor startup]
 - The [locking guide](https://docs.kernel.org/locking/locktypes.html)
   distinguishes CPU-local interrupt and preemption control from mutual
   exclusion between CPUs. RealOS defines its own [locking rules](ARCHITECTURE.md#concurrency).
+- Linux v6.18 elects one panicking CPU with `panic_cpu` in
+  [panic.c](https://github.com/torvalds/linux/blob/v6.18/kernel/panic.c#L301-L316).
+  [native_stop_other_cpus](https://github.com/torvalds/linux/blob/v6.18/arch/x86/kernel/smp.c#L149-L242)
+  sends a stop IPI, waits up to a second, then sends NMIs and waits 10 ms.
+  RealOS's [crash reports](DESIGN.md#crash-reports) follow the election and
+  the one-second bound.
+- The doorbell relies on sequentially consistent fences, as described for
+  [`core::sync::atomic::fence`](https://doc.rust-lang.org/core/sync/atomic/fn.fence.html)
+  and C++20 [atomics.fences]. A fence on each side orders a store before
+  a later load. Without one, x86 lets the load pass the store, as Intel
+  SDM volume 3 shows under "Loads May Be Reordered with Earlier Stores to
+  Different Locations".
 
 ## Clock
 
@@ -261,13 +273,13 @@ initial image offset, selectors and control registers. The
 [Writing an OS in Rust discussion of double faults](https://os.phil-opp.com/double-fault-exceptions/)
 explains why a CPU entry stack matters when the old stack is unusable.
 
-`make crash-test` uses a separate kernel labeled `-test` for thirteen injected
+`make crash-test` uses a separate kernel labeled `-test` for fourteen injected
 cases. Its ELF is `target/diagnostics/x86_64-unknown-none/release/realos`.
 The tests cover two panic stages, an invalid instruction,
 a null read, a kernel stack guard, a double fault during page-fault entry,
 writes to code and descriptor memory, stack execution, an absent
-direct-map alias, the heap guard, allocation failure and a masked local
-timer. The regular ELF has no injection switches. Five more boots use that
+direct-map alias, the heap guard, allocation failure, a masked local
+timer and a fault after a completed report. The regular ELF has no injection switches. Five more boots use that
 regular kernel with a hidden TSC, no calibration sources, a missing keyboard
 controller, a PIC shell without a PIT or a QEMU-injected NMI. The tests check the report, matching build,
 screen stability and applicable source addresses or linker symbols.

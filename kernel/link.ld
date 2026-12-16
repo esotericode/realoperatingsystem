@@ -32,7 +32,9 @@ SECTIONS {
         . = ALIGN(4096);
     } :data
     /* Reserve the stacks in the image. RealOS omits all guard pages from
-       its page tables and never creates direct-map aliases for this image. */
+       its page tables and never creates direct-map aliases for this image.
+       The boot CPU owns the first five. Only the CPU elected to report a
+       crash enters the last. */
     .stacks (NOLOAD) : ALIGN(4096) {
         stacks_start = .;
         . += 4096;

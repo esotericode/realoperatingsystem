@@ -6,7 +6,15 @@
 //! A timer interrupt only wakes the CPU. The clock decides whether the
 //! deadline has passed, so an early, late or stale timer interrupt cannot
 //! end a wait at the wrong time.
+//!
+//! Masking interrupts only holds off producers on the waiting CPU. A
+//! `Doorbell` covers producers on other CPUs.
 use crate::clock::Instant;
+use core::sync::atomic::{
+    AtomicU32,
+    Ordering::{Relaxed, SeqCst},
+    fence,
+};
 
 /// What a wait needs from the processor and its devices. Interrupts are
 /// masked during every call except while `halt` runs. On one CPU that
@@ -57,6 +65,50 @@ pub fn next<I: Idle>(cpu: &mut I, deadline: Option<Instant>) -> Option<I::Event>
         cpu.disarm();
     }
     outcome
+}
+
+/// Lets a CPU halt until another CPU publishes an event, with no lock
+/// between them. The waiter announces itself before its last check for
+/// an event, and the producer looks for a waiter after publishing. A
+/// fence orders each side's two steps, so at least one side sees the
+/// other. Either the check finds the event, or the producer finds the
+/// waiter and interrupts it. With interrupts masked from the check to the
+/// halt, that interrupt ends the halt even if it arrives first.
+pub struct Doorbell(AtomicU32);
+
+const NOBODY: u32 = u32::MAX;
+
+impl Doorbell {
+    pub const fn new() -> Self {
+        Self(AtomicU32::new(NOBODY))
+    }
+
+    /// Announce that `cpu` may halt. Check for events afterwards, and
+    /// halt only if there are none.
+    pub fn listen(&self, cpu: u32) {
+        self.0.store(cpu, Relaxed);
+        fence(SeqCst);
+    }
+
+    /// Withdraw the announcement after finding an event or waking up. An
+    /// interrupt already on its way arrives later and only wakes the CPU.
+    pub fn quiet(&self) {
+        self.0.store(NOBODY, Relaxed);
+    }
+
+    /// Call after publishing an event. Returns the CPU to interrupt, if
+    /// one may be halted.
+    pub fn ring(&self) -> Option<u32> {
+        fence(SeqCst);
+        let cpu = self.0.swap(NOBODY, Relaxed);
+        (cpu != NOBODY).then_some(cpu)
+    }
+}
+
+impl Default for Doorbell {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 #[cfg(test)]
@@ -439,5 +491,127 @@ mod tests {
             }
             assert!(stale > 0, "the sweep never raced the timer");
         }
+    }
+}
+
+#[cfg(test)]
+mod doorbell {
+    extern crate std;
+    use super::*;
+    use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering::*};
+    use std::{
+        thread,
+        time::{Duration, Instant},
+    };
+
+    #[derive(Clone, Copy)]
+    enum Step {
+        Listen,
+        Check,
+        Halt,
+    }
+
+    /// CPU 1 runs `order` until it finds an event. CPU 0 publishes one
+    /// and rings. A halted CPU stays halted until an interrupt is pending,
+    /// and a pending interrupt ends the next halt at once. `schedule`
+    /// picks which CPU moves at each turn. Returns whether CPU 1 found the
+    /// event and whether the doorbell had to wake it.
+    fn run(order: [Step; 3], schedule: u32) -> (bool, bool) {
+        let bell = Doorbell::new();
+        let event = AtomicBool::new(false);
+        let (mut pc, mut produced, mut pending, mut halted, mut woken) =
+            (0, 0, false, false, false);
+        for turn in 0..32 {
+            let consumer = !halted || pending;
+            let producer = produced < 2;
+            if !consumer && !producer {
+                return (false, woken);
+            }
+            if consumer && (!producer || schedule >> turn & 1 == 1) {
+                if halted {
+                    (halted, pending, woken, pc) = (false, false, true, 0);
+                    continue;
+                }
+                match order[pc] {
+                    Step::Listen => bell.listen(1),
+                    Step::Check if event.load(Acquire) => {
+                        bell.quiet();
+                        return (true, woken);
+                    }
+                    Step::Check => {}
+                    Step::Halt if pending => (pending, pc) = (false, usize::MAX),
+                    Step::Halt => halted = true,
+                }
+                pc = pc.wrapping_add(1) % 3;
+            } else {
+                if produced == 0 {
+                    event.store(true, Release);
+                } else if let Some(cpu) = bell.ring() {
+                    assert_eq!(cpu, 1);
+                    pending = true;
+                }
+                produced += 1;
+            }
+        }
+        unreachable!("the model did not settle");
+    }
+
+    #[test]
+    fn every_interleaving_delivers_the_event() {
+        let (mut woken, mut found) = (0, 0);
+        for schedule in 0..1 << 16 {
+            let (got, rang) = run([Step::Listen, Step::Check, Step::Halt], schedule);
+            assert!(got, "schedule {schedule:#b} slept through the event");
+            if rang { woken += 1 } else { found += 1 }
+        }
+        assert!(woken > 0 && found > 0, "{woken} woken, {found} found");
+        // Checking before announcing loses the wakeup in some interleaving.
+        let lost = (0..1 << 16).filter(|&s| !run([Step::Check, Step::Listen, Step::Halt], s).0);
+        assert!(lost.count() > 0);
+    }
+
+    // Two threads stand in for CPUs. Parking is the halt and unparking
+    // the interrupt: an unpark before the park ends it at once, as a
+    // pending interrupt ends `sti; hlt`.
+    #[test]
+    fn a_producer_on_another_cpu_never_leaves_the_waiter_halted() {
+        const EVENTS: usize = 20_000;
+        // Far beyond any scheduling delay. Only a lost wakeup waits this long.
+        const LOST: Duration = Duration::from_secs(5);
+        let bell = Doorbell::new();
+        let published = AtomicUsize::new(0);
+        let (longest, halts) = thread::scope(|s| {
+            let waiter = s.spawn(|| {
+                let (mut taken, mut longest, mut halts) = (0, Duration::ZERO, 0);
+                while taken < EVENTS {
+                    bell.listen(1);
+                    let ready = published.load(Acquire);
+                    if ready > taken {
+                        bell.quiet();
+                        taken = ready;
+                        continue;
+                    }
+                    let start = Instant::now();
+                    thread::park_timeout(LOST);
+                    longest = longest.max(start.elapsed());
+                    halts += 1;
+                    bell.quiet();
+                }
+                (longest, halts)
+            });
+            for i in 1..=EVENTS {
+                published.store(i, Release);
+                if let Some(cpu) = bell.ring() {
+                    assert_eq!(cpu, 1);
+                    waiter.thread().unpark();
+                }
+                if i % 256 == 0 {
+                    thread::sleep(Duration::from_micros(200));
+                }
+            }
+            waiter.join().unwrap()
+        });
+        assert!(halts > 0, "the waiter never halted");
+        assert!(longest < LOST, "a wakeup was lost");
     }
 }

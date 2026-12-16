@@ -14,6 +14,7 @@ pub mod gpt;
 pub mod heap;
 pub mod i8042;
 mod keyboard;
+pub mod lock;
 pub mod nvme;
 pub mod paging;
 pub mod path;
@@ -22,6 +23,7 @@ pub mod power;
 pub mod rtc;
 #[cfg(test)]
 mod scarce;
+pub mod stop;
 pub mod store;
 pub mod timer;
 pub mod units;

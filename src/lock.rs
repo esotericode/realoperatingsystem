@@ -12,6 +12,11 @@
 //! the lock it wants would spin forever: a handler interrupted the holder,
 //! or the holder took the lock again. The lock panics at the caller
 //! instead. Another CPU's hold is waited for.
+//!
+//! A holder is never switched out for another thread. Every lock disables
+//! preemption before it spins and enables it again after release, so the
+//! holder stays on its CPU until it is done. A thread on the same CPU
+//! therefore never finds the lock held by a thread that cannot run.
 use core::{
     cell::UnsafeCell,
     marker::PhantomData,
@@ -31,6 +36,11 @@ pub trait Cpu {
     /// This CPU's number, unique among the CPUs that can take a lock.
     /// `u32::MAX` is reserved.
     fn id() -> u32;
+    /// Keep the running thread on this CPU. Called before a lock is taken
+    /// and paired with `enable_preemption` after its release. Pairs nest.
+    fn disable_preemption() {}
+    /// Undo one `disable_preemption`. The last one may switch threads.
+    fn enable_preemption() {}
 }
 
 /// Nobody holds the lock.
@@ -70,6 +80,9 @@ impl<T, C: Cpu, const MASK: bool> Spin<T, C, MASK> {
     #[track_caller]
     pub fn lock(&self) -> Guard<'_, T, C, MASK> {
         let enabled = MASK && C::mask();
+        // Before spinning, so a holder on this CPU can never be switched
+        // out in favor of a thread that would spin for it.
+        C::disable_preemption();
         let me = C::id();
         // Cpu is a safe trait. Even a faulty implementation must never
         // exchange FREE for FREE and hand out two mutable guards.
@@ -117,6 +130,7 @@ impl<T, C: Cpu, const MASK: bool> Drop for Guard<'_, T, C, MASK> {
         if MASK {
             C::restore(self.enabled);
         }
+        C::enable_preemption();
     }
 }
 
@@ -333,6 +347,65 @@ mod tests {
         // Unwinding released the lock, and an unheld lock never panics.
         raise(handler);
         assert_eq!(*PLAIN.lock(), 1);
+    }
+
+    // One simulated CPU that records what the lock asks of it.
+    struct Recording;
+    std::thread_local! {
+        static DEPTH: Cell<u32> = const { Cell::new(0) };
+        static MASKED: Cell<bool> = const { Cell::new(false) };
+        static EVENTS_SEEN: RefCell<Vec<&'static str>> = const { RefCell::new(Vec::new()) };
+    }
+    fn note(event: &'static str) {
+        EVENTS_SEEN.with(|e| e.borrow_mut().push(event));
+    }
+    impl Cpu for Recording {
+        fn mask() -> bool {
+            note("mask");
+            !MASKED.replace(true)
+        }
+        fn restore(enabled: bool) {
+            note("restore");
+            if enabled {
+                MASKED.set(false);
+            }
+        }
+        fn id() -> u32 {
+            0
+        }
+        fn disable_preemption() {
+            note("disable");
+            DEPTH.set(DEPTH.get() + 1);
+        }
+        fn enable_preemption() {
+            note("enable");
+            DEPTH.set(DEPTH.get().checked_sub(1).expect("unpaired enable"));
+        }
+    }
+
+    #[test]
+    fn a_holder_cannot_be_preempted_until_release() {
+        let outer: Lock<u32, Recording> = Lock::new("outer", 0);
+        let inner: IrqLock<u32, Recording> = IrqLock::new("inner", 0);
+        {
+            let _a = outer.lock();
+            assert_eq!(DEPTH.get(), 1);
+            {
+                let _b = inner.lock();
+                assert_eq!(DEPTH.get(), 2);
+                assert!(MASKED.get());
+            }
+            assert_eq!(DEPTH.get(), 1);
+            assert!(!MASKED.get(), "interrupts stayed masked");
+        }
+        assert_eq!(DEPTH.get(), 0);
+        // Masking comes first and preemption returns last, so a switch at
+        // release never happens with interrupts masked by the lock.
+        let events = EVENTS_SEEN.with(|e| e.take());
+        assert_eq!(
+            events,
+            ["disable", "mask", "disable", "restore", "enable", "enable"]
+        );
     }
 
     // A lock held by another CPU is waited for, however long it is held.

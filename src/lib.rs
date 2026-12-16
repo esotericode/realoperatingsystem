@@ -24,6 +24,7 @@ pub mod power;
 pub mod rtc;
 #[cfg(test)]
 mod scarce;
+pub mod sched;
 pub mod selftest;
 pub mod stop;
 pub mod store;

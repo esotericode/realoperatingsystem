@@ -1,272 +1,277 @@
 # RealOS roadmap
 
-**Next task — a CPU check and a nanosecond clock (v0.3.0, step 1).**
-
-This plan builds the foundations of the system described in the
-[architecture](ARCHITECTURE.md): time, every CPU core, threads, interrupt-driven
-drivers, programs, real filesystems and then a desktop. Each step still gives
-the owner something to try. The next milestone is planned in detail. Later
-milestones name their goals and dependencies and are refined when they come
-up.
+**Next task — [CPU capabilities and a monotonic clock](#next-task).**
+The first major demonstration is three independent
+programs sharing the machine. We should be able to type in the editor,
+see stars move and stop a calculation without losing the draft.
 
 ## Where RealOS stands
 
-**v0.2.0 is complete.** In QEMU, the owner can write a note, turn off the
-virtual machine, start it again and read the same note. On the Dell, the
-owner confirmed `reboot` and reported that `shutdown` powered it off. Read-only
-drive support is done in QEMU: `make drive-run` lists a virtual drive's
-partitions without writing to it.
-
-RealOS boots through UEFI and Limine to a shell built into the kernel. The
-[README](../README.md) lists the commands that work today. Documents of up
-to 1 MiB live in [directories](DESIGN.md#directories-and-paths) in RAM. In
-QEMU, a virtual NVMe [data disk](DESIGN.md#data-disk) keeps them across a
-power-off. On the Dell, files last for one boot. The kernel runs on one CPU,
-with no threads or user programs. The [architecture](ARCHITECTURE.md#what-todays-code-becomes)
-lists which parts of today's code stay, which evolve and which are stopgaps.
-The [Dell baseline](DESIGN.md#hardware-record) is `v0.1.1-b0003`.
+**v0.2.0 is complete.** RealOS boots through UEFI and Limine. The shell,
+editor and drivers run on a single CPU in the kernel. QEMU can save a
+note to its data disk, shut down and read it after a cold boot. Later
+work added read-only GPT listing in QEMU. The Dell has booted from USB,
+restarted and powered off. Its files still live in RAM for one boot.
+See the [current commands](../README.md), [physical test record](DESIGN.md#hardware-record)
+and [completed steps](#completed).
 
 ## How this plan works
 
-- **Foundations first.** A step builds on the architecture or is labeled a
-  stopgap in the architecture's table, with the step that replaces it.
-- **Something to try.** Each step ends with something the owner can see or
-  do, in QEMU or on the Dell, and checks someone else can rerun.
-- **Small steps.** Each step is demonstrated and tested on its own. A
-  step may take several commits.
-- **Open to change.** An owner request or a dependency found along the way
-  can reorder the plan. Record major choices in [DESIGN.md](DESIGN.md) and
-  architectural ones in the [architecture's decision log](ARCHITECTURE.md#decision-log).
+The [architecture](ARCHITECTURE.md) records the intended boundaries and
+[what we can reuse](ARCHITECTURE.md#what-todays-code-becomes). Work in
+small, demonstrable changes. Preserve an existing test or add a new one
+that exposes the reason for each change. Keep the previous working path
+until the new one can replace it.
+
+Versions group related work. Follow dependencies and change the order if
+an earlier experiment would answer an important question. Later steps are
+planning guidance. Their presence here does not approve a disk format,
+freeze a system call interface or set a release date.
 
 ## Milestones
 
-| Milestone | Steps | The owner can try |
+| Milestone | Steps | What the owner can try |
 | --- | --- | --- |
-| **v0.3.0 Time and cores** | 1-3 | Accurate time, a CPU that sleeps until it is needed, and every core running |
-| v0.4.0 Threads | 4-5 | Busy background work while the shell stays responsive, and a latency measurement |
-| v0.5.0 Devices | 6-8 | A device list, interrupt-driven NVMe and the Dell's SSD listed read-only |
-| v0.6.0 Programs | 9-12 | Programs in their own memory, a crash that leaves the system running, and the shell as a program |
-| v0.7.0 Storage | 13-15 | A real filesystem and FAT32 |
-| v0.8.0 Installation | 16-17 | The Dell starting from its SSD and keeping files |
-| v0.9.0 Platform and input | 18-20 | Battery and lid, USB keyboards and mice, the touchpad |
-| v1.0.0 Desktop | 21-22 | Windows, a pointer and several programs on screen |
+| [v0.3 Foundations](#v030-time-and-multiple-cores) | 1–4 | Inspect the clock, watch an animation with no keyboard input and see each CPU do work. |
+| [v0.4 Scheduling](#v040-scheduling-and-events) | 5–6 | Run background jobs while typing and cancel a blocked job. |
+| [v0.5 Applications](#v050-protected-programs) | 7–9 | Run three protected programs and crash one while the others keep working. |
+| [v0.6 Interfaces](#v060-communication-files-and-drivers) | 10–13 | Connect programs, draw into a shared surface and run the shell and editor outside the kernel. |
+| [v0.7 Storage](#v070-storage) | 14–17 | Inspect the Dell SSD read-only and recover saves on a disposable disk. |
+| [v0.8 Installation](#v080-installation-and-recovery) | 18–20 | Install, try an update and recover the previous system with files intact. |
+| [v0.9 Platform](#v090-platform-and-input) | 21–23 | Try battery and lid reporting, USB input and the touchpad. |
+| [v1.0 Desktop](#v100-desktop) | 24–25 | Use independent windows and recover from a compositor failure. |
 
-Milestones 7, 8 and 9 depend on milestone 6 but not much on each other. They
-can be reordered if the owner prefers.
+The bootloader can supply programs before physical storage works.
+Graphics experiments need surfaces and input. They can proceed without an
+installer, a native filesystem or an accelerated GPU. Platform work can
+start as soon as the relevant driver interfaces exist.
 
 ## Next task
 
-**Step 1: a CPU check and a nanosecond clock.** This replaces the
-[time stopgap](ARCHITECTURE.md#what-todays-code-becomes): PIT ticks at
-100 Hz, and waits that count ticks or assume a CPU of at most 10 GHz. Every
-later step uses the clock: deadlines, the scheduler, timeouts and latency
-measurement.
+**Step 1. CPU capabilities and a monotonic clock.** The current
+[wait loop](../kernel/hardware.rs) counts PIT ticks and uses a cycle
+budget that assumes a maximum clock rate. An early device timeout depends
+on CPU frequency. Replace that assumption with elapsed time. The same
+clock will serve the scheduler, animation and driver deadlines.
 
-**What the owner can try.** `cpu` and the hardware check show the required
-features, the optional features in use, and the clock's frequency and where
-it came from. `uptime` shows milliseconds. The hardware check still works
-before the keyboard and timer start.
+**What the owner can try.** Run `cpu` to see hardware capabilities,
+enabled features, the chosen time source and how its frequency was
+determined. Run `uptime` for elapsed time including milliseconds. Keep
+the USB hardware report useful if clock calibration fails.
 
-**Where to begin**
+1. **Separate detection from policy.** Reuse the CPUID calls in
+   [diagnostics](../kernel/diagnostics.rs). Decode features in `src/`
+   with host tests. Distinguish CPU support from enabled paging and
+   control-register state. Check the [hardware baseline](ARCHITECTURE.md#hardware-baseline)
+   early and name any missing requirement. Show optional features and
+   fallbacks. Keep a diagnostic path before keyboard and timer interrupts.
+2. **Build the clock.** Give callers monotonic instants, durations and
+   deadlines. Isolate counter conversion and source selection in host-tested
+   Rust. Test rounding, overflow, stale readings and invalid frequency
+   data. Nanoseconds are the unit of the interface. Report actual clock
+   resolution separately when known.
+3. **Select a time source.** Use valid CPUID 15h ratio and crystal
+   data where applicable. Treat 16h base frequency only as a qualified
+   estimate. Calibrate against HPET or poll PIT channel 2 if available.
+   Bound every probe independently of the timer being tested. Check
+   repeatability and source reliability before preferring a measurement
+   over firmware data. Record the reason for any tolerance. Cover a TSC
+   without the invariant flag, unavailable reference hardware and a
+   stalled reference. See [timekeeping references](REFERENCES.md#processor-startup-and-timekeeping).
+4. **Migrate users.** Replace tick-based waits in [power](../kernel/power.rs)
+   and [NVMe](../kernel/disk.rs), then change [uptime](../kernel/main.rs)
+   and [flight](../kernel/flight.rs). Keep the periodic wakeup until
+   step 2 supplies an actual deadline interrupt. Retain the independent
+   boot check for a timer interrupt that never arrives.
 
-1. Add `src/clock.rs` with host tests. It converts TSC cycles to
-   nanoseconds with a fixed-point multiplier and shift, which cannot
-   overflow in years of uptime. It picks a frequency from CPUID leaves 15h
-   and 16h the way Linux's `native_calibrate_tsc` does, including leaves
-   that report zero. It also derives a frequency from paired readings
-   against a reference timer.
-2. Collect the CPU checks in one place. `diagnostics::cpu` in
-   [kernel/diagnostics.rs](../kernel/diagnostics.rs) already reads CPUID
-   for display. Decode the feature bits in `src/` so the host tests cover
-   them. Missing required features (long mode, NX, write protection, a TSC,
-   a local APIC) end the boot with a clear message naming them. Optional
-   ones (invariant TSC, x2APIC, TSC deadline, PCID, SMEP, SMAP, FSGSBASE,
-   XSAVE) are reported.
-3. Calibrate. Use CPUID's value when it is given. Measure against the HPET,
-   found through the ACPI HPET table, or else by polling PIT channel 2,
-   which needs no interrupts. Report a disagreement over 1% and use the
-   measurement. Calibration runs before interrupts, so the hardware check
-   can use the clock.
-4. Replace `hardware::wait(ticks, ..)` with waits on a deadline in
-   nanoseconds. Callers are in [kernel/power.rs](../kernel/power.rs) and
-   [kernel/disk.rs](../kernel/disk.rs). `uptime` in
-   [kernel/main.rs](../kernel/main.rs) and `flight` in
-   [kernel/flight.rs](../kernel/flight.rs) read the clock. The PIT keeps
-   waking the idle CPU until step 2 replaces it.
+**Evidence.** Host tests exercise valid, missing and noisy inputs and long
+uptimes. In QEMU check elapsed time against an independent reference,
+justify any tolerance from the reference's precision and test timeout
+behavior. Run the [existing suites](../AGENTS.md#verify-the-change)
+including the no-keyboard, no-PIT USB report. Record the Dell's selected
+source at the next physical test. Keep calibration accuracy distinct from
+a [performance comparison](DESIGN.md#when-to-measure-performance).
 
-**Decisions to record in DESIGN.md**
+## v0.3.0 Time and multiple cores
 
-- How the frequency was chosen and the tolerance used.
-- How to treat a TSC not marked invariant. The Dell's is marked, but QEMU
-  11.1.4's TCG emulator cannot set the flag, so the QEMU suites run without
-  it. Using the TSC anyway with a note in the report, or falling back to
-  the HPET, are the obvious options.
-- What the Dell reported, once it is tested.
+1. **Clock.** Establish the monotonic clock. Before changing
+   scheduling, preserve a numbered single-CPU build and a repeatable
+   typing scenario. Reuse existing tests. Optional timing can answer a
+   later regression question without becoming a release condition.
+2. **Deadline timers.** Use a local APIC deadline or one-shot interrupt.
+   Allow a wait for either a key or a deadline. Today `flight` calls
+   `hardware::next`, which can halt until an interrupt. Test that stars
+   still move with no typing, Esc interrupts the wait and the idle shell
+   needs no periodic wakeup. Keep a deliberate diagnostic path for PIC.
+3. **Make sharing safe.** Apply the [concurrency rules](ARCHITECTURE.md#concurrency)
+   before sharing a resource. Review the [heap reentry check](../kernel/heap.rs),
+   frame and page-table ownership, [keyboard queue](../kernel/hardware.rs),
+   CMOS and PCI port pairs, serial output, display and [fault stacks](../kernel/irq.S).
+   Record the owner or lock order for each. Keep IRQ work bounded.
+   Exercise simultaneous allocations, contention, wakeup races and a
+   reporter that cannot get an acknowledgment. Use host models until
+   step 4 can run these tests on multiple CPUs.
+4. **Bring up processors.** Validate the [Limine handoff](ARCHITECTURE.md#processor-startup)
+   against the page-table switch. Establish per-CPU state, interrupt
+   stacks, timers and a bounded panic stop protocol. Distinguish detected,
+   online and idle CPUs. Test an inter-processor wakeup and verify that a
+   clock read on another CPU cannot move time backwards. Run QEMU with one
+   and several CPUs. Make each online CPU complete identifiable work.
+   Keep the hardware report independent of secondary CPU startup.
 
-**Acceptance checks**
+## v0.4.0 Scheduling and events
 
-- Host tests cover the conversion at 0.4 to 10 GHz over ten years of
-  uptime, frequency selection from real and missing CPUID values, and
-  calibration from noisy readings.
-- `make smoke` compares `uptime` with the host clock and the CMOS clock
-  over several seconds. The crash and USB suites pass, including the report
-  that stops before keyboard and timer setup.
-- On the Dell, at the next hardware session, the hardware check shows the
-  clock's frequency and source. Record them in the hardware record.
+5. **Threads.** Switch guarded kernel stacks, preempt a busy job, block
+   and resume threads and distribute runnable work. Start on one CPU so
+   extra cores cannot hide starvation. Try `spin`, `threads` and `stop`.
+   Confirm the shell and workers all make progress and stopped threads
+   release their resources. Test migration with active deadlines.
+6. **Waits.** Wake the console thread from keyboard input. Support a wait
+   on several events with a deadline. Race input against sleep, timeout
+   and cancellation. Verify no missing keys, duplicate delivery or stale
+   waiters. Replay the earlier typing scenario while jobs are busy.
+   Investigate repeatable pauses, including the slowest interactions.
 
-## v0.3.0 Time and cores
+## v0.5.0 Protected programs
 
-1. **A CPU check and a nanosecond clock.** The [next task](#next-task).
-2. **Deadline timers.** Each CPU's local APIC timer fires at the next
-   deadline, in TSC-deadline mode when available and one-shot mode
-   otherwise. The periodic PIT interrupt and `hardware::ticks` go away. An
-   idle CPU sleeps until its next deadline or an interrupt. *Try:* `cpu`
-   shows wakeups per second, near zero while idle, and `flight` keeps an
-   even frame rate. Decide what the legacy PIC diagnostic mode keeps.
-3. **Every core.** Each CPU gets a per-CPU area reached through the GS
-   base, its own GDT, TSS, interrupt stacks and timer. A spinlock type
-   disables interrupts while held, and `static mut` stays only in code
-   that runs before the other CPUs start. Limine's multiprocessor request
-   starts the other CPUs, which idle until there is work. A crash stops the
-   other CPUs with an inter-processor interrupt and names the CPU that
-   failed. *Try:* the hardware check and `cpu` list every CPU. The Dell
-   should show eight. The QEMU suites run with one and with four CPUs.
+7. **Run the first program.** Load a static ELF64 from a Limine module.
+   Preserve or copy the module before replacing loader mappings. Provide
+   a separate address space, checked system call entry and return, thread
+   state preservation and a console handle with limited rights. Run
+   `hello` and `crash`. Bad images and invalid pointers must leave the
+   shell usable. Exercise both supported and fallback CPU features.
+8. **Launch and collect programs.** Add explicit spawn, handle rights,
+   arguments, wait, exit status and cleanup. Provide a small Rust library
+   and a reproducible example build with symbols. Deny unauthorized
+   handles. Exercise a stale handle, a child exiting during a wait and
+   repeated spawn and exit with no leaked resources.
+9. **Try three programs.** Reuse the editor's in-memory draft, a background
+   calculation and `flight` drawing into a bounded preview surface. The
+   console still owns display and input. Run them together on one CPU and
+   several. Crash the calculation, collect its report, keep typing in the
+   intact draft and verify that the preview advances. Restart the worker.
+   No persistent volume or complete window system is required.
 
-## v0.4.0 Threads
+## v0.6.0 Communication, files and drivers
 
-4. **Kernel threads and a scheduler.** Threads with guarded stacks,
-   context switches, per-CPU run queues, preemption by the deadline timer,
-   wait queues, sleeping locks and sleeping until a deadline. *Try:* `spin 8`
-   starts eight busy threads, `threads` shows them spread across the CPUs
-   and the shell stays responsive. `stop` ends them.
-5. **Interrupts wake threads.** The keyboard interrupt queues input and
-   wakes the console thread. The shell and console run as a kernel thread.
-   Build the latency benchmark described in the
-   [design notes](DESIGN.md#kernel-boundaries): input to the last
-   framebuffer write, idle and under `spin` load. *Try:* the benchmark's
-   report, in QEMU and on the Dell.
-
-## v0.5.0 Devices
-
-6. **PCI Express and message-signaled interrupts.** Configuration through
-   ECAM, found in the ACPI MCFG table, with the legacy ports kept for
-   QEMU's i440fx. Capability lists, MSI and MSI-X, and a per-CPU vector
-   allocator. *Try:* `pci` lists devices, their classes and interrupt modes.
-7. **The driver model.** A device registry fed by PCI and the ACPI tables.
-   Drivers match by class, vendor and device, or ACPI hardware ID, and can
-   probe, start, stop, suspend and resume. They offer class interfaces,
-   such as block and input devices. The i8042 and NVMe drivers move onto
-   it. *Try:* `devices` lists every device and its driver, including
-   devices with none.
-8. **A block layer and interrupt-driven NVMe.** MSI-X, an I/O queue pair
-   per CPU and asynchronous requests. Threads sleep while they wait. The
-   data disk rides on the block layer. Any controller other than QEMU's data
-   disk is read-only, enforced by `nvme::permitted`. *Try:* on the Dell,
-   the hardware check and `disk` list the SSD's model, capacity and
-   partitions as `read-only`, and a read benchmark reports throughput.
-   Never show the drive's serial number. Show the Host Memory Buffer size
-   the drive requests, and leave the buffer disabled. The
-   [read-only drive notes](DESIGN.md#decisions-for-the-dells-ssd) carry
-   the details. If the Dell's Linux is still installed, compare the list
-   with `sudo fdisk -l /dev/nvme0n1` there.
-
-## v0.6.0 Programs
-
-9. **The virtual file system.** Mount points, nodes and open files inside
-   the kernel. Today's file tree becomes a RAM filesystem, and the data-disk
-   store backs it in QEMU until step 15. [src/path.rs](../src/path.rs)
-   keeps parsing paths. *Try:* the shell behaves as before and `mounts`
-   lists what is mounted.
-10. **User mode.** User address spaces, ring 3, SYSCALL entry, SMEP and
-    SMAP, checked copies to and from user memory, and saved FPU and vector
-    state per thread with XSAVE. The first program arrives as a Limine
-    module. *Try:* `run hello` prints a greeting. `run crash` shows a
-    report naming the program, and the shell carries on.
-11. **The system interface.** Handles, spawn, wait and exit status, files
-    and directories through handles, pipes and a console device, as the
-    [architecture](ARCHITECTURE.md#programs-and-the-system-interface)
-    describes. The `realos-user` library wraps them for Rust programs.
-    *Try:* a program lists a directory, and two programs connected by a
-    pipe.
-12. **The shell and editor become programs.** The kernel keeps a small
-    recovery console, reached with a key combination. A key ends a stuck
-    program. *Try:* the familiar shell, now as a program, and the recovery
-    console after ending it.
+10. **Interprocess communication and shared surfaces.** Connect two
+    programs with a pipe. Add
+    bounded channels, checked transfer of handles, notifications and
+    shared memory. Use the same wait rules as the scheduler. Present
+    the preview through shared buffers and return them for reuse.
+    Close a peer mid-frame and verify cleanup and continued interaction.
+11. **Virtual filesystem.** Introduce mounts, open files, byte-oriented
+    reads and writes, per-process working directories and explicit save
+    semantics. Adapt the RAM tree and QEMU snapshots behind these
+    interfaces. Keep each backend's limits local. Test binary files in
+    RAM, two processes resolving the same relative name differently,
+    failed saves, cancellation and the existing QEMU cold boot.
+12. **Driver interfaces.** Define discovery, matching, resource claims,
+    interrupts and safe teardown around existing devices. Move keyboard
+    decoding behind input events. Use the existing polled NVMe driver to
+    exercise the block interface. Test missing devices, refusal of writes
+    on read-only drives and removal with a waiting caller.
+13. **Everyday programs.** Move the shell and editor outside the kernel.
+    Reuse line editing and document logic. Keep the familiar keys, storage
+    labels, error messages and discard behavior. End a stuck shell and
+    reach the recovery console. Build an example outside the kernel tree
+    using the [application development kit](ARCHITECTURE.md#application-development-and-portability).
+    Use a small library port to identify missing APIs.
 
 ## v0.7.0 Storage
 
-13. **A page cache.** File reads and writes go through cached pages on
-    block devices. *Try:* reading a large file a second time is faster.
-14. **FAT32.** Read, then write, for the EFI system partition and later
-    USB sticks. *Try:* `make drive-run` lists the files on the USB image's
-    EFI partition, and the Dell lists those on its SSD's EFI partition,
-    read-only.
-15. **The RealOS filesystem.** A design note comes first. The architecture
-    proposes copy-on-write with checksums, so a save never overwrites live
-    data. It replaces the data disk's snapshot format. If the owner has
-    QEMU notes worth keeping, offer a one-time copy. Pass the cold-boot test
-    with power cut at every write. *Try:* thousands of files of any size
-    in QEMU, kept across power-offs.
+14. **PCI Express and DMA.** Add ECAM from MCFG, capability discovery,
+    MSI and MSI-X, vector allocation and device-visible DMA mappings.
+    Show the chosen driver and interrupt mode. Test limited resources,
+    alternate PCI access and a controller with fewer queues than CPUs.
+15. **Asynchronous block I/O.** Move NVMe onto completion interrupts.
+    Exercise concurrent reads, timeout, reset and flush on virtual drives.
+    Retain buffers while the device might still access them. Keep
+    `nvme::permitted` enforcement. Only the dedicated QEMU data disk
+    accepts writes at this stage. Verify other disk images byte for byte.
 
-## v0.8.0 Installation
+    **First physical read.** In the normal shell, show the Dell SSD's
+    model, capacity, GPT partitions and requested Host Memory Buffer
+    size with `disk`. Label the drive read-only, leave HMB disabled and
+    omit the serial number. Compare the partition list with the existing
+    system if available. Keep the early hardware report independent of
+    controller initialization. See the [SSD notes](DESIGN.md#decisions-for-the-dells-ssd).
+16. **Choose and test persistent storage.** Compare existing formats
+    with a native checksummed copy-on-write design. Record why the
+    chosen backend fits our recovery, tooling and maintenance needs.
+    Reuse the [cold-boot test](#v020) and interrupt writes and flushes
+    at each boundary on disposable images. Cover damaged metadata,
+    full disks, binary content, large files and failed replacements.
+    Test dirty-page writeback and memory reclamation if adding a cache.
+    Keep snapshots as a test backend and offer a way to copy old notes.
+17. **EFI files.** Read FAT32, then test writes on disposable images.
+    List the boot files, reject malformed volumes and keep all physical
+    access read-only. Validate the chosen disk layout against recovery
+    and rollback before the installer depends on it.
 
-The Dell is dedicated to RealOS, and nothing on its SSD needs to be kept.
-Reading the SSD is allowed. Writing or erasing it waits for the owner's
-go-ahead, given at the time.
+## v0.8.0 Installation and recovery
 
-16. **Install in QEMU.** An installer writes a GPT, an EFI partition holding
-    Limine and the kernel, and a RealOS partition onto an emulated disk
-    shaped like the Dell's. The running build copies its own kernel, which
-    Limine provides, and Limine's files, passed as modules, so it needs no
-    USB storage driver. *Try:* a QEMU machine starts from its disk after
-    installation.
-17. **Install on the Dell,** when the owner says so. Collect any hardware
-    data that needs the Dell's Linux first. Later builds install from a USB
-    stick the same way. *Try:* the Dell starts without the stick and keeps
-    notes across power-offs.
-
-If the owner wants the Dell to start from its SSD sooner, its Linux can copy
-Limine and a RealOS kernel onto the existing EFI partition. RealOS changes
-nothing there and files still last for one boot.
+18. **Install on a virtual disk.** On an explicitly selected disposable
+    image, create GPT, an EFI partition, space for two matching system
+    builds and storage for personal files. Supply installer assets as
+    Limine modules. Boot without the original image. Keep an independent
+    recovery USB that can inspect and repair a failed installation.
+19. **Upgrade and roll back in QEMU.** Write a recognizable note. Stage
+    and verify a new build, simulate an interrupted update and try a
+    kernel that fails before the desktop. Check manual boot selection
+    and automatic fallback for an unconfirmed trial. Recover the previous
+    kernel and its programs. Verify the note byte for byte after rollback
+    and after a successful upgrade. Also boot recovery with the installed
+    system unreadable.
+20. **Install on the Dell when authorized.** The owner dedicated this
+    laptop to RealOS. Record any remaining Linux hardware information
+    before the first installation. Identify the exact drive, explain the
+    intended writes and obtain the owner's approval at that time. Boot
+    from the SSD without the stick. Verify persistence, recovery boot
+    and selection of a previous working build. An upgrade preserves files.
 
 ## v0.9.0 Platform and input
 
-18. **An AML interpreter.** Port ACPICA or uACPI, with Clang added to the
-    build. This needs the [project license](ARCHITECTURE.md#licensing) to be
-    settled first. It replaces the `\_S5` reader. *Try:* the power button,
-    the lid and the battery level.
-19. **USB.** xHCI, then HID keyboards and mice, then mass storage. *Try:* a
-    USB keyboard and mouse in QEMU and on the Dell, and reading a USB stick.
-20. **The Dell's touchpad.** The LPSS I2C controller, its GPIO interrupt
-    and HID over I2C. *Try:* the pointer follows the touchpad.
+21. **Firmware.** Evaluate ACPICA and uACPI, licensing, build requirements
+    and integration costs. Exercise battery level, lid and power button
+    events. Keep the limited AML reader until its replacement preserves
+    shutdown on the Dell and in QEMU.
+22. **USB.** Add xHCI, then HID keyboards and mice. Unplug a device while
+    a program waits for input and reconnect it. Read removable storage
+    through the same block and FAT32 interfaces.
+23. **Touchpad.** Bring up the Dell's LPSS I2C controller, GPIO interrupt
+    and HID over I2C. The same application should accept pointer events
+    from a USB mouse and the touchpad.
 
 ## v1.0.0 Desktop
 
-21. **Graphics for programs.** The framebuffer and shared-memory buffers
-    as devices a program can use. Font rendering moves into a user library.
-22. **The compositor.** Windows, focus, a pointer and input routing, as
-    described in the [architecture](ARCHITECTURE.md#graphics-and-input).
-    *Try:* edit a note in one window while a star field animates in
-    another, and close either without losing the other. The recovery
-    console stays reachable.
+24. **Composition.** Give the user-space compositor display ownership,
+    input routing, focus and frame scheduling. Build on the earlier
+    shared surfaces. Add adjustable scaling, Unicode text and efficient
+    redraws. Keep the readable default and test different resolutions.
+25. **Use the desktop.** Edit a note in one window while the star field
+    animates in another. Switch focus, close either, save and reopen.
+    Force a compositor failure and regain the console. Restart the
+    desktop without rebooting. Keep a recovery path independent of it.
 
 ## Later
 
-Sleep through s2idle, CPU power management, the IOMMU, Ethernet, then
-Wi-Fi, audio, GPU acceleration and a port of Rust's standard library.
+Consider s2idle, CPU power management, IOMMU isolation, Ethernet, Wi-Fi,
+audio and GPU acceleration as real workloads call for them. Evaluate Rust
+`std` and C library support against the programs we want to bring over.
 
-**Learnux, RealOS explaining itself.** The owner's idea: a tool inside
+**Learnux, RealOS explaining itself.** The owner wants a tool inside
 RealOS for learning how it works. A split screen shows the running build's
 own source code beside commentary on the section in view, with search
 across files, symbols and notes. The commentary hasn't been written yet.
 It is refreshed when the owner decides, not with every change. "Learnux"
-is a working name. It fits naturally as a program after step 12.
+is a working name. It can use the program and file interfaces from v0.6.
 
-Proposed approach, open to revision:
+The following approach is provisional.
 
 - Keep commentary as plain text files in a `learn/` directory of this
   repository. Anchor each note to a file and a named item, such as `with`
-  in `kernel/heap.rs`, not a line number, so notes survive nearby edits.
+  in `kernel/heap.rs`, so notes survive nearby edits.
 - Have Make pack the source and the notes into one archive per build and
   load it as a Limine module. The viewer then always shows the code that is
   running, and it needs no disk driver.
@@ -276,8 +281,8 @@ Proposed approach, open to revision:
 
 ## Pending hardware session
 
-`v0.2.0-b0026` is the v0.2.0 release. Nothing in it needs a new Dell test.
-Read-only drive support runs only in QEMU, so it adds no Dell test either.
+`v0.2.0-b0026` is the v0.2.0 release. Its checks below are optional.
+The read-only drive work after this release runs only in QEMU.
 If the owner tries it, record the results with the image number and
 kernel ID in the [hardware record](DESIGN.md#hardware-record).
 
@@ -310,22 +315,23 @@ in a temporary directory under `target/`. A recognizable multiline entry is
 saved, the VM shuts down, and a new QEMU process reads it back exactly. A
 revision, a discarded edit, a session where every write fails and one
 where only the header writes fail each leave the last successful contents
-intact. Disks holding unknown data stay byte-for-byte unchanged. Step 15
-reruns this test on the RealOS filesystem.
+intact. Disks holding unknown data stay byte-for-byte unchanged. The
+[storage milestone](#v070-storage) repeats this test with the proposed
+replacement backend before making it the default.
 
 ### Read-only drives
 
 Done in QEMU after v0.2.0. The NVMe driver has a
 [read-only mode](DESIGN.md#read-only-drives) enforced at command
 submission, and `disk` lists GPT partitions at 512 and 4,096 bytes per
-sector. `make smoke` checks four drives byte for byte. Step 8 brings the
-same listing to the Dell's SSD.
+sector. `make smoke` checks four drives byte for byte. The
+[first physical read](#v070-storage) brings the same listing to the Dell's SSD.
 
 ## Maintaining this plan
 
 After each step, move observed behavior into the README and record
-hardware results with their exact build in the design notes. Replace the
-next task above with the first unfinished step, its entry points and a
-test someone else can run without the original chat. Detail the next
-milestone's steps when the current one ends, and update the architecture
-when a step changes it.
+hardware results with their exact build in the design notes. Keep the
+next task specific enough for someone to start without the original chat.
+Give it entry points and a repeatable check. Record new
+constraints and their reasons in the [decision log](ARCHITECTURE.md#decision-log).
+Keep implementation proposals open until an experiment justifies them.

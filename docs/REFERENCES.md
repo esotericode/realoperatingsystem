@@ -97,6 +97,27 @@ each table as hex. To replay a table, save its raw bytes, for example with
 `REALOS_DSDT=dsdt.dat cargo test --lib aml::tests::replay -- --ignored --nocapture`.
 Keep firmware dumps in the ignored `raw/` folder, never in Git.
 
+## Processor startup and timekeeping
+
+These references support the [planned changes](ROADMAP.md#v030-time-and-multiple-cores).
+
+- The Limine protocol specifies where [response structures live](https://github.com/limine-bootloader/limine-protocol/blob/877c2d4c50e170575f8b8e7fbf7b8fa89b1dc157/PROTOCOL.md#L102-L103)
+  and how to [release a parked processor](https://github.com/limine-bootloader/limine-protocol/blob/877c2d4c50e170575f8b8e7fbf7b8fa89b1dc157/PROTOCOL.md#mp-multiprocessor-feature).
+  Compare the required write to `goto_address` with the read-only loader
+  mappings in [the current kernel](../kernel/memory/paging.rs).
+  Use the [module response](https://github.com/limine-bootloader/limine-protocol/blob/877c2d4c50e170575f8b8e7fbf7b8fa89b1dc157/PROTOCOL.md#module-feature)
+  to locate programs and preserve their storage through the handoff.
+- Compare the [clock source and clock event roles](https://docs.kernel.org/timers/timekeeping.html)
+  and the [x86 TSC synchronization discussion](https://docs.kernel.org/virt/kvm/x86/timekeeping.html#tsc-synchronization).
+  Counter frequency and agreement across CPUs need separate checks.
+- Intel SDM volume 2 describes CPUID leaves 15h and 16h. Linux v6.18
+  [native_calibrate_tsc](https://github.com/torvalds/linux/blob/v6.18/arch/x86/kernel/tsc.c#L625-L674)
+  demonstrates an Intel-specific fallback using base MHz with a valid
+  ratio. Do not generalize it to every CPU.
+- The [locking guide](https://docs.kernel.org/locking/locktypes.html)
+  distinguishes CPU-local interrupt and preemption control from mutual
+  exclusion between CPUs. RealOS defines its own [locking rules](ARCHITECTURE.md#concurrency).
+
 ## Clock
 
 The [MC146818A datasheet](https://www.scs.stanford.edu/23wi-cs212/pintos/specs/mc146818a.pdf)
@@ -111,6 +132,9 @@ QEMU's `-rtc base=` option sets the guest clock for the smoke test.
 
 ## Data disk
 
+- The [DMA mapping guide](https://docs.kernel.org/core-api/dma-api-howto.html)
+  explains the distinction between CPU, physical and device addresses
+  and the lifetime of a mapping. Use it when replacing the polled driver.
 - The [NVM Express Base Specification 1.4c](https://nvmexpress.org/nvm-express-specification-archives/)
   matches the Dell's NVMe 1.4 drive. Section 3.1 lists the controller
   registers, section 4.3 PRP entries, section 7.6.1 initialization and

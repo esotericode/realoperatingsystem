@@ -1,13 +1,10 @@
 # Working on RealOS
 
-RealOS is a Rust hobby OS for the joy of using a computer you built.
-The owner has booted it from USB on a Dell Latitude 5520. The long-term
-goal is a real, modern OS: every CPU core in use, programs running side by
-side in protected memory, a graphical desktop, and a system that is fast
-yet stable on current Intel and AMD PCs. [The architecture](docs/ARCHITECTURE.md)
-describes it. The owner prefers doing it right to doing it fast. Each
-milestone should still give them something they can try. Prioritize
-correctness, stability and a quick response to input.
+RealOS is a passion project with a practical goal. Build an independent,
+general-purpose Rust OS for modern PCs that the owner can enjoy using
+every day. Aim for a responsive desktop, protected applications that can
+run together, and reliable use of multiple cores. The Dell Latitude 5520
+is the first physical test machine. Keep the system useful at each step.
 
 ## Start here
 
@@ -34,12 +31,16 @@ in QEMU. Both run targets build a new numbered image.
 - Agents may make substantial engineering decisions. Explain the reason,
   tradeoffs and verification for a major change in the design notes. Ask
   when an owner preference or consequential change of scope matters.
-- Build for the architecture, not only for the next demo. Before writing
-  code, check that it would survive several CPUs, preemption, user
-  programs and hardware other than the Dell. A shortcut that would not is
-  a stopgap: add it to the architecture's table with the step that will
-  replace it, and keep it small. If a step can't fit the architecture,
-  propose a change to the architecture instead of working around it.
+- Design interfaces around what an application or driver needs to do.
+  Identify who owns a resource, who can share it, how a caller waits and
+  what happens on failure or exit. Start with the simplest implementation
+  that meets those needs. Defer frameworks without a concrete user.
+- Preserve working behavior and tests. Replace one implementation at a
+  time behind a small interface. Check assumptions about preemption,
+  interrupts and other CPUs before changing who can call the code.
+  Give temporary implementations a [replacement condition](docs/ARCHITECTURE.md#what-todays-code-becomes).
+  Distinguish decisions, proposals and open questions. A roadmap entry
+  alone does not settle a design choice.
 - Favor simple, familiar designs. The kernel is monolithic Rust with a
   small assembly boundary, with drivers inside it. RealOS has its own
   system interface. Linux or POSIX binary compatibility is a non-goal.
@@ -48,29 +49,39 @@ in QEMU. Both run targets build a new numbered image.
   relevant source revision or specification section and track notices for
   reused work. Copy only code under a permissive license until the owner
   chooses a [project license](docs/ARCHITECTURE.md#licensing).
-- Target modern hardware: UEFI, ACPI, PCI Express, NVMe, xHCI and
-  multicore x86-64 CPUs about as new as the Dell. Don't add support for
-  legacy hardware such as BIOS boot, floppy or optical drives, IDE or
-  spinning disks.
+- Select features and drivers by discovered capabilities. Keep Dell quirks
+  local to the driver and test a different configuration where relevant.
+  Follow the [hardware baseline](docs/ARCHITECTURE.md#hardware-baseline).
+  Keep BIOS boot, floppy and optical drives, IDE and spinning disks
+  outside the current scope.
 - Prefer current stable Rust and tools. Check for updates at milestone
   boundaries or toolchain changes, including binaries under `.tools/bin/`
   when present. Pin tested versions and document exceptions in
   [the toolchain notes](docs/REFERENCES.md#toolchain-and-specifications).
-- Keep the regular console clean and artwork opt-in. Preserve fast typing,
-  visible errors and an obvious way back from interactive tools. Keep work
-  in interrupt handlers bounded. Exercise ordinary logic in `src/` on the
-  host and document the invariants behind each unsafe boundary.
+- Keep the regular console clean and artwork opt-in. Preserve the readable
+  32-pixel type at 1080p, fast typing, visible errors and an obvious way
+  back from interactive tools. Bound the work in interrupt handlers.
+  Exercise ordinary logic in `src/` on the host and document the
+  invariants behind each unsafe boundary.
 - Preserve the USB report that works before keyboard and timer setup.
   Test the polling keyboard path separately from the interrupt-driven shell.
   The Dell can have a working i8042 even with its firmware flag clear.
+- Use [performance comparisons](docs/DESIGN.md#when-to-measure-performance)
+  to answer a question that could change a decision. Skip benchmarking
+  when there is no useful comparison. Never invent a latency, startup,
+  throughput or memory target to complete a milestone. Keep correctness
+  tests for lost input, timeouts, resource leaks and stalled work.
+  If a numerical limit matters, document who or what requires it.
 
 ## Storage and hardware
 
 Develop storage on regular image files and disposable QEMU guests. Keep
 the boot image in snapshot mode. Reading the Dell's internal SSD is
-allowed. Writing or erasing it, as the [installation](docs/ROADMAP.md#v080-installation)
-plans, needs the owner's go-ahead at the time. Nothing on the SSD needs to
-be kept. Building an image does not authorize writing a physical drive.
+allowed. [Installation and recovery](docs/ROADMAP.md#v080-installation-and-recovery)
+start on disposable virtual disks. Obtain the owner's go-ahead for the
+specific physical drive and operation before writing or erasing it.
+Preserve personal files across upgrades. Building an image does not
+authorize writing a physical drive.
 
 `HARDWARE.md` and `raw/` are optional, ignored local material with unique
 identifiers. Keep reports, raw dumps and machine-specific identifiers out

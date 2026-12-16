@@ -1,8 +1,9 @@
 # RealOS design decisions
 
-RealOS is a hobby operating system for people who enjoy discovering how a
-computer works. The point of each milestone is something a person can do on
-the machine. Keep the experiments small enough to understand and easy to undo.
+These notes describe the running system and the evidence behind its design.
+The [architecture](ARCHITECTURE.md) describes the general-purpose OS we
+want to use every day. Keep experiments small enough to understand and
+easy to undo. Record the tradeoffs here as each change lands.
 
 ## Interaction goals
 
@@ -54,11 +55,46 @@ programs and a driver model, and which of today's choices are stopgaps.
   emulated keyboard and examine pixels, including error paths and scrolling.
   Keep hardware checks separate from emulator results.
 - **Responsiveness.** Prioritize input ahead of optional animation work.
-  A future latency benchmark should measure the time from input arrival to
-  the last framebuffer write under idle and busy workloads, including slow
-  outliers. That interval excludes keyboard scanning and panel refresh.
-  A camera can measure actual key-to-light latency. There is no measured
-  latency target yet.
+  Preserve the [Dell experience](#hardware-record) as programs and drivers
+  begin sharing the machine.
+
+## When to measure performance
+
+Start with a decision. What did someone notice, what two cases can we
+compare, and what would we change if the difference held up? If there is
+no useful answer, try the feature, check correctness and move on. Routine
+development needs no separate performance suite or score.
+
+| Question | Comparison | What we would do |
+| --- | --- | --- |
+| Did scheduling make typing uneven? | Replay the same edit on the same machine before and after scheduling. On the new build, repeat while a background job runs. | If pauses repeat, trace the input queue, wakeup and drawing separately. Check that the job also makes progress. |
+| Does a desktop change delay the first thing a person can do? | Compare the previous and candidate builds from the same start event until a test key is accepted and drawn. Record the first visible frame separately. | If an optional service delays interaction, try starting it later and check the first action again. |
+| Is the file cache worth its memory? | Read the same file cold and warm. Compare device reads and retained pages under memory pressure. | Keep the cache if it saves useful I/O and releases memory when needed. |
+
+Suppose the desktop starts in 1.5 seconds. That observation alone gives
+us no reason to optimize startup. If the first window appears sooner but
+ignores the first keystroke, fix the missed input first.
+
+For a comparison, record the builds, hardware or VM configuration,
+workload and exact start and end events. Keep cold and warm runs separate.
+Repeat enough to tell a consistent change from run-to-run variation.
+Look at typical behavior and long pauses. If the evidence is noisy, say
+so. Do not use QEMU timings to set expectations for the Dell.
+
+The useful opportunity **before preemption** is to preserve a repeatable
+typing scenario while the single-CPU console still exists. Reuse the
+smoke test's input and screen checks. Keep a numbered reference build.
+If lightweight tracing would help, sample from enqueueing a key in the
+kernel to the last framebuffer write for its echo. Keep logging out of the
+measured path. That interval excludes keyboard scanning and panel refresh.
+Skip the timing work if it would delay the scheduler. The b0022 feedback
+is qualitative and supplies no numeric baseline.
+
+Keep testing lost input, hangs, time going backwards, leaks and damaged
+saves as failures. A device deadline, a chosen display refresh interval
+or a demonstrated user need can justify a specific bound. Record its
+source and what happens when it is missed. Test harness timeouts prevent
+stuck runs. They do not define how fast RealOS should feel.
 
 ## Hardware record
 
@@ -445,7 +481,7 @@ index and either a directory marker or the file's text. The root has no
 node. Removing an entry marks its slot free for reuse, so the indices of
 live entries never change. Only empty directories can be removed, so every
 live node's parent is the root or a live directory. The table has no
-pointers between nodes, which keeps it simple to write to disk in step 6.
+pointers between nodes, which keeps the snapshot format simple.
 Lookups scan the whole table. The cap of 1,024 entries bounds that work,
 and 16 levels of nesting bound the walk that prints a path.
 
@@ -468,38 +504,38 @@ strings, so they never need memory.
 
 ## Data disk
 
-Step 6 of the roadmap keeps files on a disposable virtual disk in QEMU.
+The v0.2.0 implementation keeps files on a disposable virtual disk in QEMU.
 The owner can format a disk, save notes, power off and read them in a
 new QEMU process.
 
 ### Choices
 
 - **NVMe.** The Dell's SSD is an NVMe 1.4 drive. QEMU emulates NVMe, so
-  this driver can grow into the one the [installation](ROADMAP.md#v080-installation)
-  needs. A virtio disk would have been simpler but would have been thrown away.
-- **Only QEMU's controller.** This step drives PCI ID `1b36:0010` alone.
+  the driver can grow into the one [installation](ROADMAP.md#v080-installation-and-recovery)
+  needs. The [block interface](ARCHITECTURE.md#storage-and-files) should
+  also accommodate other devices.
+- **Only QEMU's controller.** This driver accepts PCI ID `1b36:0010` alone.
   After Identify Controller, only a drive with the launcher's
   `realos-data` serial may be written. Every other drive is
   [read-only](#read-only-drives). The launcher
   checks for a separate regular image and creates it exclusively if missing.
   `disk` lists any other NVMe controller, including the Dell's, and the
-  driver never maps or resets it. [Roadmap step 8](ROADMAP.md#v050-devices)
-  starts other controllers, including the Dell's, in read-only mode.
+  driver never maps or resets it. [Physical storage](ROADMAP.md#v070-storage)
+  will bring up the Dell's controller in read-only mode.
 - **Legacy PCI configuration ports.** Mechanism #1 (`0xCF8` and `0xCFC`)
   reaches the first 256 bytes of every function on q35, i440fx and the
   Dell, and it needs no mapping. That covers the header and BARs. Use ACPI
-  MCFG when a driver needs extended capabilities such as MSI-X. The scan
+  MCFG for the planned PCI Express configuration path. The scan
   visits every device on every bus, and functions 1-7 only behind
   multi-function devices: 8,192 reads at most.
 - **Polling.** One command at a time, from the foreground, with legacy
   interrupts masked in the command register and MSI left off. No new
   interrupt route is needed and interrupt handlers stay unchanged. This is
-  a stopgap. Roadmap step 8 moves NVMe to MSI-X and asynchronous requests.
-- **The whole tree on the disk.** The roadmap suggested mounting the
-  disk at `/disk` and keeping everything else in RAM. Persisting the whole
-  tree is simpler and matches the installed end state, where everything
-  lives on the SSD. The editor title, `ls` and the confirmations show the
-  storage type instead of the path.
+  a stopgap until the [asynchronous block layer](ROADMAP.md#v070-storage).
+- **The whole tree on the disk.** A single snapshot gives the current
+  editor a simple rollback path. The editor title, `ls` and confirmations
+  identify where a save went. Keep the snapshot implementation for tests
+  as the [VFS](ARCHITECTURE.md#storage-and-files) gains other backends.
 
 ### Driver
 
@@ -593,8 +629,8 @@ tests cover PCI scanning and filtering for other vendors.
 ## Read-only drives
 
 RealOS reads the partition table of a QEMU drive without writing to it.
-[Roadmap step 8](ROADMAP.md#v050-devices) reads the Dell's SSD the same
-way, through the interrupt-driven driver.
+The [storage milestone](ROADMAP.md#v070-storage) will read the Dell's
+SSD through the interrupt-driven driver.
 
 ### Choices
 
@@ -620,7 +656,7 @@ way, through the interrupt-driven driver.
   time it runs.
 - **No repair.** UEFI 2.11 §5.3.2 says software must restore a damaged
   copy from the good one. RealOS reports the damage and lists the good
-  copy. Writing partition tables waits for the installer, roadmap step 16.
+  copy. Writing partition tables waits for the [installer](ROADMAP.md#v080-installation-and-recovery).
 
 ### Partition table reader
 
@@ -661,21 +697,21 @@ the boot image an explicit boot index.
 
 ### Decisions for the Dell's SSD
 
-These decisions were made for the polled driver. Roadmap step 8 revisits
-the first two when NVMe moves to MSI-X and ECAM.
+These choices describe the polled QEMU driver. The [storage milestone](ROADMAP.md#v070-storage)
+revisits the first two when NVMe moves to MSI-X and ECAM.
 
 - **No MSI-X.** The driver polls with interrupts masked.
 - **No ACPI MCFG.** The legacy configuration ports reach the header and
   BARs, which are all the driver reads.
 - **No Host Memory Buffer.** A drive uses host memory only after the host
   enables it with Set Features (feature 0Dh), which `nvme::permitted`
-  refuses. Whether a DRAM-less drive reads fast enough without it is for
-  roadmap step 8 to observe. That step shows the size the drive requests.
+  refuses. Show the requested size when the physical driver arrives.
+  Revisit allocation if a real workload warrants the memory cost.
 - **Timeouts before the timer.** `hardware::wait` counts timer ticks or,
   without a timer, a TSC budget that assumes at most 10 GHz. In the
   hardware check, which runs before the timer starts, a 5-second limit
-  stays bounded but can last about 20 seconds at 2.5 GHz. Roadmap step 1
-  replaces both with deadlines on a calibrated clock.
+  stays bounded but can last about 20 seconds at 2.5 GHz. The planned
+  [clock](ROADMAP.md#v030-time-and-multiple-cores) replaces both with calibrated deadlines.
 
 ### Verification
 

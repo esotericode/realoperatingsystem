@@ -1,8 +1,13 @@
 # RealOS
 
-RealOS is a hobby OS written in Rust for x86-64 UEFI computers.
-The shell opens in a clean text console.
-Type `sky` to see the mountain observatory or `flight` to fly through the stars.
+RealOS is an independent, general-purpose operating system written in
+Rust for modern x86-64 PCs. We're building it for fun and aiming to use
+it for everyday work. We want a responsive desktop where applications
+run side by side and a crash in one leaves the others running.
+
+**Today** RealOS boots through UEFI to a text console on one CPU.
+Write a note, type `sky` to see the mountain observatory or try `flight`
+to fly through the stars. The shell and editor still run inside the kernel.
 
 **Latest Dell test — `v0.1.6-b0023`.** The Latitude 5520 booted from USB,
 and the owner reported that `shutdown` powered it off. The earlier b0022
@@ -17,10 +22,15 @@ for one boot.** In QEMU, `make disk-run` adds a virtual NVMe data disk, and
 saved notes survive a power-off. `reboot` and `shutdown` end the session
 after asking, and `date` reads the firmware clock. Notes can grow to 1 MiB
 on the kernel heap and live in directories. `make drive-run` shows RealOS
-reading a virtual drive's partition table without writing to it. The
-[architecture](docs/ARCHITECTURE.md) describes the system RealOS is growing
-into: every core in use, programs and a desktop. The
-[roadmap](docs/ROADMAP.md) gives the next step.
+reading a virtual drive's partition table without writing to it.
+
+**Where we're going.** The [roadmap](docs/ROADMAP.md) starts with reliable
+timekeeping, safe use of multiple cores and scheduling. The first
+[protected programs](docs/ARCHITECTURE.md#programs-and-the-system-interface)
+will load from memory so we can try them before choosing a filesystem.
+An early test will run the editor, a calculation and a moving star field
+together. We want typing to feel as immediate and the text to stay as
+easy to read as on the Dell today.
 
 **Continuing development?** Start with [AGENTS.md](AGENTS.md) for project
 goals, engineering decisions, verification and build numbering. All

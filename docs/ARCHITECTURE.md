@@ -1,337 +1,380 @@
 # RealOS architecture
 
-This document describes the operating system RealOS is growing into. The
-[design notes](DESIGN.md) record what exists today and why. The
-[roadmap](ROADMAP.md) orders the work. Every step on the roadmap should
-move the code toward this picture. When a shortcut is unavoidable, it is
-labeled as a stopgap and listed [below](#what-todays-code-becomes).
+RealOS is an independent, general-purpose operating system for modern PCs.
+We build it in Rust for the pleasure of understanding and using a computer
+we made our own. A good day on RealOS might include editing source, running
+a build in the background and opening a second window to see how it works.
+Typing should still feel immediate. A failing program should cost us only
+that program.
 
-Change this document deliberately. Record each decision and its reason in
-the [decision log](#decision-log). Decisions marked *proposed* are the
-agents' recommendations and await the owner's review.
+This is the **target design**. The [design notes](DESIGN.md) describe what
+runs today. The [roadmap](ROADMAP.md) gives the next experiments. The
+[decision log](#decision-log) separates commitments from proposals. A
+temporary implementation has a specific [reason to replace it](#what-todays-code-becomes).
 
 ## Goals
 
-- **A modern operating system for current PCs.** It uses every CPU core.
-  Programs run side by side, each in its own protected memory. It has a
-  graphical desktop. It is fast and stable.
-- **Built mostly by us, in Rust.** Open-source code is ported or studied
-  where that saves real effort, such as firmware interpreters, font
-  rasterizers or image formats.
-- **Done right.** Foundations come before features that depend on them. Code
-  that will be replaced is labeled as a stopgap when it is written.
-- **Enjoyable and understandable.** Each step still gives the owner
-  something to try. The code stays readable enough to learn from.
+- Run independent applications in protected memory. Use available cores
+  when work can run in parallel and let idle cores sleep.
+- Keep the responsive keyboard, comfortable text and clear errors of the
+  [first Dell sessions](DESIGN.md#hardware-record) as the desktop grows.
+- Make it practical to write, debug and port software. Keep the kernel
+  small enough to understand and test each change in isolation.
+- Protect saved work across crashes and upgrades. Keep a way to recover
+  even if the normal desktop, boot volume or newest kernel fails.
 
-Non-goals: legacy hardware such as BIOS boot, floppy and optical drives,
-spinning disks or 32-bit CPUs. Also out of scope: Linux or POSIX binary
-compatibility, other CPU architectures and multi-user server features.
+The initial scope excludes BIOS boot, 32-bit CPUs, other instruction sets,
+legacy storage drivers, Linux binary compatibility and multi-user server
+administration. Portable source and libraries are welcome.
 
 ## Hardware baseline
 
-RealOS targets 64-bit Intel and AMD PCs about as new as the Dell or newer.
-As a guide, that means Intel Core 11th generation or AMD Ryzen 5000 and
-later. Such machines have UEFI firmware, ACPI tables, PCI Express with
-memory-mapped configuration (ECAM), NVMe storage, xHCI USB controllers,
-message-signaled interrupts (MSI and MSI-X), several cores and an
-invariant time stamp counter (TSC).
+The **Dell Latitude 5520** is the first physical reference. Its four cores
+and eight logical processors, i8042 keyboard, I2C touchpad, NVMe drive and
+1080p display give us concrete cases. QEMU q35 with OVMF is the repeatable
+virtual reference. Keep i440fx while it usefully tests alternative paths.
 
-- **Required.** 64-bit long mode with four-level paging, NX, write
-  protection, a TSC and a local APIC. The kernel checks these at boot and
-  says clearly what is missing.
-- **Used when present, with a fallback.** An invariant TSC, x2APIC, the
-  TSC-deadline timer, PCID and INVPCID, SMEP and SMAP, FSGSBASE, XSAVE and
-  1 GiB pages. The hardware check shows which are in use.
-- **Legacy devices that modern machines still use stay supported.** The
-  Dell's built-in keyboard is an i8042 device emulated by the embedded
-  controller. The CMOS clock gives the date. The PIT remains a fallback
-  for calibrating the TSC.
-- **Not supported.** BIOS boot, ISA devices, floppy and optical drives,
-  IDE, spinning disks and the legacy PIC as a normal interrupt path.
+Support follows capabilities. Discover them and report what is present,
+what is enabled and why a fallback was selected. Avoid CPU generation
+cutoffs and machine-wide vendor tests.
 
-The **reference machine** is the owner's Dell Latitude 5520. It has an
-11th-generation Intel Core CPU with 4 cores and 8 threads, an invariant
-TSC with a TSC-deadline timer, x2APIC, HPET and MCFG tables, and an NVMe
-SSD that uses MSI-X. Its touchpad is HID over I2C behind an Intel LPSS I2C
-controller, with a GPIO-routed interrupt. It sleeps only through s2idle
-(modern standby). It has no S3.
+| Scope | Target and fallback |
+| --- | --- |
+| Kernel boot | x86-64 UEFI, four-level paging, write protection and NX. The planned clock and interrupt path expects a TSC and local APIC. Name missing requirements in the earliest usable diagnostic. |
+| Platform | Discover topology, timers and routing from ACPI. Prefer PCI Express ECAM when available. Keep the legacy PCI configuration path for machines that need it. |
+| Optional acceleration | Detect invariant TSC, TSC deadline, x2APIC, PCID, INVPCID, SMEP, SMAP, FSGSBASE, XSAVE and large pages independently. Check enabled state before use and test the fallback. |
+| Per-device support | Select drivers by class, IDs and capabilities. Keep documented quirks in the affected driver. Missing storage still permits a RAM session. Missing input still permits a hardware report. |
 
-The **reference virtual machine** is QEMU's q35 machine with OVMF. Tests
-also run the older i440fx machine while that costs nothing. Other machines
-are supported through discovery, not special cases. Drivers match devices
-by class where they can, and quirks live in the driver with a citation.
-QEMU's other device models give cheap evidence that the Dell's devices are
-not the only ones that work.
+Modern PCs can still use older interfaces. Keep the Dell keyboard and CMOS
+clock, PIT calibration where needed and the PIC diagnostic path. Exercise
+one and several CPUs, missing devices and optional features switched off.
+Record separately what ran in emulation and on each physical machine.
 
 ## Kernel structure
 
-RealOS has a monolithic, preemptive, multiprocessor kernel, like Linux.
-The scheduler, memory manager, drivers and filesystems run in the kernel.
-Programs run in user mode, each in its own address space. Separate
-user-mode drivers, as in a microkernel, are not planned.
+A modular monolithic kernel runs the scheduler, memory manager, device
+drivers and filesystems in kernel mode. Applications and desktop services
+run in user mode. The kernel owns resource access. Applications own their
+interface, data formats and everyday policy.
 
-The code keeps its two-part layout:
+- `src/` contains hardware-independent logic with host tests. Keep reusable
+  algorithms independent of privileged code and the shell.
+- `kernel/` contains hardware access, CPU state, page tables and kernel
+  integration. Document each unsafe boundary, including who else can
+  access the same memory and when.
+- The planned Cargo workspace adds a user library, small shared interface
+  definitions and program crates. Keep the shared definitions independent
+  of kernel layout. Programs must be buildable without linking the kernel.
 
-- **`src/`** holds hardware-independent logic: parsers, data structures,
-  allocators, decoders and the bookkeeping behind drivers. It builds and
-  runs its tests on the host. Most new logic belongs here.
-- **`kernel/`** holds the code that touches hardware, page tables and CPU
-  state, and the glue around `src/`. Its unsafe boundaries are small and
-  documented.
-
-Within the kernel, these subsystems have clear interfaces:
-
-| Subsystem | Responsibility |
-| --- | --- |
-| Architecture | Descriptor tables, interrupt and exception entry, CPU features, context switches, system call entry, APIC |
-| Memory | Physical frames, kernel and user address spaces, the kernel heap, DMA buffers |
-| Time | The clock, per-CPU timers, deadlines |
-| Scheduler | Threads, per-CPU run queues, wait queues, sleeping locks |
-| Platform | ACPI tables and the AML interpreter, PCI Express, interrupt routing, power |
-| Drivers | Storage, input, display, USB and later network and audio, grouped by class |
-| Block and files | Request queues, the page cache, partitions, the virtual file system (VFS), filesystems |
-| Processes | Address spaces, handles, program loading, system calls |
-| Console and diagnostics | The recovery text console, crash reports, the hardware check |
-
-Interrupt handlers do bounded work, acknowledge the device and wake a
-thread. Anything longer runs in a kernel thread.
+An interface should say who owns the resource, which operations can block,
+how failure is reported and how the resource is released. Start with a
+real caller. Replace an implementation behind that boundary and rerun the
+caller's tests before removing the old path.
 
 ## Concurrency
 
-Every core runs kernel code, so all kernel code must be correct with
-several CPUs running and interrupts arriving.
+**Before a second CPU or a preemptible thread can use a subsystem**, list
+its shared state, interrupt callers and lock order. An exclusive owner is
+often enough. For example, a console thread can own the display while
+other threads send it work.
 
-- **Per-CPU state.** Each CPU has its own area, reached through the GS
-  base: its current thread, run queue, timer queue, interrupt stacks, GDT,
-  TSS and APIC identity.
-- **Locks.** Short critical sections use spinlocks. A spinlock that an
-  interrupt handler can also take disables interrupts on the local CPU while
-  held. Longer sections use sleeping locks once the scheduler exists. Simple
-  counters and flags use atomics. A lock is never held across a sleep.
-  DESIGN.md records the lock order.
-- **No unguarded globals.** `static mut` is limited to boot code that runs
-  before other CPUs start, with a comment explaining why it is safe.
-- **Inter-processor interrupts** handle rescheduling, TLB shootdowns and
-  stopping the other CPUs before a crash report.
-- **Startup.** Limine's multiprocessor request starts the other CPUs at
-  boot. s2idle, the Dell's only sleep state, keeps every CPU online, so
-  RealOS needs no start sequence of its own for now.
+- **Per CPU.** Each logical CPU owns its scheduler state, current thread,
+  timer queue, APIC identity, GDT, TSS and guarded exception and reporting
+  stacks. Keep a thread on its CPU while it borrows CPU-local state.
+- **Locks.** Use short spinlocked sections with preemption disabled.
+  If a local interrupt can take the lock, save and disable local interrupts
+  before locking and restore the previous state on release. Other CPUs
+  still need mutual exclusion. Never block while holding a spinlock.
+  Sleeping locks belong in thread context. Record lock order with each
+  subsystem and avoid calling external callbacks while locked.
+- **Interrupts.** Acknowledge the device, capture bounded work and signal
+  a waiter. Defer allocation, blocking I/O and drawing to threads. Publish
+  queue data before signaling. An atomic counter alone cannot protect a
+  multi-step change to a queue.
+- **Scheduling.** Guard each thread stack. Start with preemptible threads
+  on one CPU, then distribute runnable work. A thread may be running on
+  only one CPU. Wake a remote idle CPU when its work changes. Exercise
+  migration, starvation, cancellation and wakeups that race with sleep.
+- **Crashes.** Elect one reporter. Ask peers to stop, bound the wait and
+  report missing CPUs. The reporter needs no normal locks, allocator or
+  compositor. Keep the initial fault and CPU identity visible.
+
+### Processor startup
+
+Limine's multiprocessor request is the proposed first path. Its parked CPUs
+need an explicit handoff. Today [paging](../kernel/memory/paging.rs) maps
+bootloader-reclaimable memory read-only. The [protocol](REFERENCES.md#processor-startup-and-timekeeping)
+requires writing each processor's entry pointer. Plan a narrowly writable
+handoff while keeping the rest of the loader data protected. Publish the
+prepared state before releasing a CPU. Switch to kernel stacks and page
+tables, acknowledge readiness and retire temporary access only after all
+users are accounted for. Reserve any memory still needed by parked CPUs.
+Keep the one-CPU path and the early USB report working independently.
 
 ## Time
 
-- **Clock.** The TSC, converted to nanoseconds since boot. CPUs in the
-  baseline mark it invariant: it runs at a constant rate, even in deep idle
-  states. QEMU's TCG emulator does not set that flag, so the kernel must
-  also handle an unmarked TSC. Its frequency comes from CPUID leaves 15h and
-  16h when they report it. Otherwise RealOS calibrates it against the HPET,
-  and failing that against the PIT. Wall-clock time is the CMOS clock at
-  boot plus the monotonic clock.
-- **Timers.** Each CPU programs its local APIC timer for its next deadline.
-  It uses TSC-deadline mode when available and one-shot mode otherwise. An
-  idle CPU takes no periodic ticks.
-- **Waiting.** Code waits for a deadline, not a tick count. Threads sleep
-  until a deadline or an event. Spinning is limited to short, bounded waits
-  that the hardware demands.
+Use **monotonic time** for elapsed intervals, deadlines and scheduling.
+It must never go backwards across a CPU migration. Use a separate wall
+clock for calendar time. Preserve the unknown time zone of the firmware
+clock. Adjusting the calendar must leave deadlines unchanged.
+
+Separate the clock that reads time from the timer that wakes a CPU. Prefer
+a validated TSC converted to nanoseconds. Check its rate and cross-CPU
+agreement separately. If a source is unreliable, select a verified
+alternative or constrain scheduling to CPUs with a consistent clock.
+See the [calibration plan](ROADMAP.md#next-task).
+
+Use the local APIC in TSC-deadline or one-shot mode. Sleep until the next
+event or deadline. Keep early boot and hardware polling bounded even if
+the expected interrupt never arrives.
 
 ## Memory
 
-- **Physical memory.** The frame allocator manages usable RAM from the
-  memory map. It gains contiguous allocations for DMA and large pages, and
-  per-CPU caches when measurements call for them.
-- **Kernel address space.** The higher half is shared by all address
-  spaces. It holds the direct map of RAM, the kernel image, the heap, the
-  device register window and per-CPU stacks with guard pages. Kernel pages
-  are never both writable and executable.
-- **User address spaces.** The lower half belongs to each process. The page
-  fault handler maps pages on demand. Copy-on-write and memory-mapped files
-  come later. SMEP and SMAP keep the kernel from executing or casually
-  touching user memory. Copying to and from user memory goes through checked
-  helpers.
-- **Kernel heap.** It grows and shrinks with demand, taking frames from
-  the frame allocator instead of reserving a fixed share at boot.
-  Frequently allocated kernel objects get size-class caches.
-- **DMA.** Drivers receive physically contiguous buffers from the memory
-  subsystem. The Dell's VT-d IOMMU (its DMAR table) can later confine each
-  device's DMA.
-
-## Interrupts and devices
-
-- **Controllers.** Each CPU has a local APIC, in x2APIC mode when
-  available. The I/O APIC carries the remaining wired interrupts, such as
-  the keyboard and GPIO-routed lines like the Dell's touchpad. PCI Express
-  devices use MSI-X, or MSI when MSI-X is missing. A vector allocator
-  assigns vectors per CPU. The legacy PIC remains a diagnostic fallback only.
-- **PCI Express.** Configuration space is reached through ECAM, found in
-  the ACPI MCFG table. The legacy configuration ports remain only for
-  machines without MCFG, such as QEMU's i440fx.
-- **Driver model.** The kernel enumerates PCI and ACPI devices and offers
-  each to the drivers that match its class, vendor and device, or ACPI
-  hardware ID. A driver can probe, start, stop, suspend and resume. It
-  receives its registers, interrupt vectors and DMA buffers from the kernel.
-  It offers a class interface: block device, input device, display or,
-  later, network interface. Bus drivers such as xHCI handle hot-plug.
-
-## Storage and files
-
-- **Block layer.** Requests are queued and complete asynchronously. NVMe
-  uses MSI-X and an I/O queue pair per CPU. A page cache serves file reads,
-  writes and memory-mapped files.
-- **Partitions.** GUID partition tables, through the existing reader.
-- **VFS.** One namespace with mount points. Path parsing comes from today's
-  `src/path.rs`. Programs reach files through handles.
-- **Filesystems.**
-  - *Proposed:* a RealOS-native filesystem for the system and the owner's
-    files on the SSD. It is copy-on-write and checksummed, and it never
-    overwrites live data. That extends today's disk format to real files,
-    many of them and of any size. It gets its own design note before code.
-  - FAT32 for the EFI system partition, where the boot loader and kernel
-    live, and for USB sticks. Installing new builds from RealOS needs it.
-  - Reading Linux filesystems is optional and later.
+- **Frames and mappings.** Track ownership of physical frames. Share the
+  supervisor-only upper half across address spaces. Maintain guard pages
+  and prevent writable aliases of executable pages. Invalidate obsolete
+  translations on all affected CPUs before returning frames for reuse.
+- **Processes.** Give each process its own lower half. Start with explicit
+  mappings and checked copies across the user boundary. Validate ranges,
+  permissions and lengths, and handle a fault during a copy. Add demand
+  paging, file mappings and copy-on-write when a caller requires them.
+- **Heap.** Make allocation safe under contention before sharing the heap.
+  Keep ordinary exhaustion recoverable. Grow beyond the boot window when
+  needed. Add caches or per-CPU pools only for a demonstrated workload.
+- **Device memory.** A DMA mapping gives the driver device-visible addresses,
+  direction, length and a lifetime. Keep CPU pointers and physical frame
+  numbers separate from those addresses. Start with a simple bounce buffer.
+  The interface should also admit scatter/gather and IOMMU translation.
+  Keep buffers pinned until completion or a confirmed stop. A timeout alone
+  does not release them. See the [mapping reference](REFERENCES.md#data-disk).
 
 ## Programs and the system interface
 
-Decided: RealOS has its own system interface and no Linux personality.
-Programs are written mainly for RealOS, and its own tools come first.
+Start with statically linked ELF64 programs in ring 3. Load the first
+executables from Limine modules and later use the same loader for files.
+Validate the image and mappings before starting a thread. A process owns
+an address space, a handle table, a working directory and one or more
+threads. Save and restore each thread's complete enabled CPU state,
+including floating-point and vector state.
 
-- **Executables** are statically linked ELF64 files that run in ring 3 in
-  their own address space. Programs enter the kernel with SYSCALL. The set
-  of system calls is small, numbered and versioned.
-- **Handles.** Every kernel object a program uses is reached through a
-  handle, a small per-process integer like a Unix file descriptor. Objects
-  include files, directories, processes, threads, pipes, shared memory,
-  timers and devices such as the display. Per-handle rights can come later.
-- **Spawn, not fork.** A process starts a new program from an executable
-  and passes it handles explicitly. This is simpler than fork and suits
-  threads.
-- **Familiar conventions, no compatibility promise.** Files are byte
-  streams. Paths use `/`. Programs have a working directory, environment
-  variables, an exit status and standard input, output and error. Pipes
-  connect programs. These cost little, and they keep a later compatibility
-  library possible.
-- **The RealOS user library** (working name `realos-user`) gives Rust
-  programs system call wrappers, an allocator, threads, I/O and text
-  formatting. Programs start as `no_std` with `alloc`. Porting Rust's
-  standard library as a new target can follow if it proves worthwhile.
-- **Ported code** is mostly libraries and algorithms, compiled from source:
-  font rasterizers, image and compression formats and firmware
-  interpreters. C is fine where that is the source language. If a whole
-  POSIX program is ever worth porting, a small C library in user space can
-  translate its calls. The kernel never grows a second personality.
-- **Programs replace built-ins.** The shell, the editor and the other tools
-  become programs. The kernel keeps a minimal recovery console.
-- **Isolation.** A program cannot corrupt another program or the kernel.
-  A crashing program is reported and the system carries on. Users and
-  permissions can come later if RealOS needs them.
+Keep the native system call interface small and versioned. Use the
+x86-64 `SYSCALL` instruction for entry. Start with
+`spawn`, explicit handle inheritance, console I/O, wait and exit. Add
+calls when a program needs them. Define argument widths, errors, partial
+results and ownership across the boundary. Avoid exposing internal Rust
+layouts. Use familiar paths, arguments, environment variables, standard
+streams and exit status. No `fork` or Linux kernel ABI is required.
+
+### Handles and object lifetimes
+
+A handle is a process-local reference to a typed kernel object with
+explicit rights **from the first program**. A child receives only handles
+passed to it. A lookup checks the type and the rights required for the
+operation. A duplicate or transfer may retain or narrow rights.
+It can never widen them.
+An integer from another process grants no access by itself.
+
+Distinguish an object from a handle to it. Closing a handle removes that
+reference. An active operation or mapping holds its own reference until
+completion or safe cancellation. Prevent stale handles from selecting a
+different object after slot reuse. On exit, cancel outstanding waits,
+close handles and release mappings. Reclaim an object when its last user
+and any device activity are gone. Allow a parent to collect exit status
+without retaining the child's entire address space.
+
+A bad user pointer, crash or forced termination must leave other programs
+and the recovery console usable. Bound resources such as queued messages
+and handles. Report exhaustion to the caller.
+
+## Interprocess communication
+
+Give programs and kernel threads a common way to wait for several events.
+An editor should be able to
+sleep until a key arrives, a save finishes, a peer closes or a deadline
+expires. Drivers and the scheduler need the same reliable wakeup rules
+before the first user program exists.
+
+| Primitive | First use | Contract |
+| --- | --- | --- |
+| Wait and notification | Keyboard and timer | Subscribe and recheck readiness without losing a wakeup. Return the ready source or a timeout, closure or cancellation result. Clean up every registration. |
+| Pipe | Connect two programs | Bounded byte stream with partial I/O, backpressure and end of stream after the last writer closes. |
+| Channel | Requests and replies between programs | A successful send moves attached handles into the queue. A failed send leaves them with the sender. Bound the queue and close unclaimed handles if the receiver exits. |
+| Shared memory | Pixel buffers | Map the same object into two processes with separate permissions. Exchange ownership of each frame over a channel before reusing it. |
+
+Keep service protocols in user space. A future clipboard, audio service
+or desktop can use these primitives without a new system call per feature.
+Test a full queue, a peer exiting mid-request, cancellation during a wait
+and a transferred handle with insufficient rights.
+
+## Application development and portability
+
+Make it easy to build a useful program outside the kernel tree. The first
+SDK should provide a Rust user library (working name `realos-user`), a
+target and linker configuration, a small example and a command that runs
+it in QEMU. Include symbols, per-process fault reports and a way to match
+a reported address to the program and build.
+
+Begin with `no_std` and `alloc`. Wrap system calls, memory allocation,
+I/O, threads, time and IPC in the library. Exercise the interface by
+porting a small library from source. Document version changes and test
+compatibility with the examples before promising a stable application ABI.
+
+Keep a path open to Rust `std` and a user-space C library that adapts
+familiar file, time and threading APIs. Evaluate them against real ports,
+such as a text renderer, Lua or SQLite. Put compatibility helpers in user
+space. Neither a POSIX application interface nor binary compatibility is
+a prerequisite for the first native tools.
+
+## Interrupts and devices
+
+Discover PCI Express devices through MCFG and ECAM where available, and
+platform devices through ACPI. Route wired interrupts through the I/O APIC.
+Use the local APIC on each CPU and allocate vectors for MSI-X or MSI when
+supported. Handle limited vectors and missing capabilities explicitly.
+
+A driver matches a device, claims resources, starts, stops and releases
+them. Give it register mappings, interrupt routes and DMA mappings. Stop
+accepting work, wake callers and drain or safely cancel requests before
+removal. Add suspend, resume and hot-plug through this lifecycle. Keep
+hardware details behind class interfaces for input, display, block
+storage and later networking and audio.
+
+## Storage and files
+
+- **VFS.** Mount filesystems in one namespace. Paths identify entries,
+  open handles identify objects, and each process resolves relative paths
+  against its own directory. Files contain arbitrary bytes. Encoding,
+  editing limits and drafts belong to applications. Keep the useful path
+  splitting logic and isolate today's ASCII and size restrictions.
+- **Block I/O.** Use bounded asynchronous requests with explicit completion,
+  cancellation and flush behavior. Let threads sleep while waiting. Start
+  with the queues and vectors the controller can provide. Scale queue
+  count when useful. GPT describes partitions independently of their contents.
+- **Persistence.** Define when a successful save survives power loss, what
+  a reader sees during replacement and how a failed write is reported.
+  Preserve the last good version and the editable draft. The current
+  [snapshot store](DESIGN.md#data-disk) remains useful for these tests.
+- **Formats.** Keep a RAM filesystem. Plan FAT32 for EFI boot files and
+  removable media. Choose the general-purpose disk format after comparing
+  existing options with a native, checksummed copy-on-write design. Test
+  crash recovery, repair, space exhaustion, format upgrades and the cost
+  of maintenance before committing. A page cache must respect flushes
+  and give memory back under pressure.
+
+## Installation and recovery
+
+Separate booting, updating the system and owning personal files. Design
+the disk layout around all three. Stage a candidate kernel and its matching
+programs beside a known-working set. Verify the candidate before selecting
+it. Keep the previous set bootable until a successful boot is confirmed.
+Offer manual selection and a fallback after a failed trial. Preserve the
+old system's ability to read the data volume across a rollback or provide
+an explicit migration and recovery plan first.
+
+Keep an independent recovery image on USB. It must reach diagnostics
+without a working desktop or installed filesystem. Rehearse interrupted
+updates and rollback on disposable QEMU disks before changing the Dell.
+Reading its SSD is allowed. Obtain the owner's approval for the specific
+physical write or erase at the time.
 
 ## Graphics and input
 
-- **Today** the kernel draws a text console on the UEFI framebuffer.
-- **The desktop** is a compositor program that owns the screen. Programs
-  draw their windows into shared-memory buffers. The compositor arranges
-  the windows and routes input events to them over its own protocol, in the
-  spirit of Wayland.
-- **The kernel provides** the framebuffer mapping, later a GPU driver,
-  input event devices and timers for frame pacing.
-- **Input drivers.** The i8042 keyboard on the Dell. USB keyboards and mice
-  through xHCI and the HID class. The Dell's precision touchpad through the
-  LPSS I2C controller and HID over I2C, which needs ACPI.
-- **Rendering** starts in software, which is enough for a simple desktop
-  at the Dell's 1920×1080. Intel Xe acceleration is optional and far off.
-- **Recovery.** The kernel's text console stays reachable even when the
-  compositor fails.
+Start with a user program drawing into a bounded surface while the
+console owns presentation. A surface describes size, stride, pixel format
+and the area that changed. Give ordinary programs access only to their own
+buffers. Route input as device-independent events. Separate physical keys
+and pointer motion from text entry so applications can later accept
+Unicode text and different layouts.
+
+Move presentation, focus and input routing to a user-space compositor.
+It owns the display, receives shared surfaces over channels and returns
+buffers when done. Pace frames with deadlines, redraw damaged areas and
+preserve readable scaling. Keep font and text layout in user libraries.
+Start with software rendering. GPU acceleration can replace that backend.
+
+Preserve the 32-pixel Noto Sans Mono default on the Dell at 1080p and
+make scaling adjustable. A recovery key must let the kernel reclaim the
+display and keyboard even if the compositor stalls. Test that ordinary
+programs cannot capture another window's keys or overwrite its surface.
 
 ## Firmware and power
 
-- **ACPI tables** are parsed by RealOS's own validated code, as today.
-- **AML interpreter.** Battery, lid, buttons, the embedded controller,
-  thermal zones, device power, s2idle, Dell hotkeys and interrupt routing
-  all depend on running the firmware's AML code. *Proposed:* port an
-  existing interpreter rather than write one. The candidates are ACPICA,
-  which Linux and FreeBSD use, and uACPI, a newer MIT-licensed interpreter.
-  Choose when that milestone starts. Today's `\_S5` reader is a stopgap
-  until then.
-- **Sleep.** The Dell supports only s2idle, which needs device power
-  management and deep CPU idle states, not an S3 sequence.
-- **CPU power.** Idle cores use MWAIT idle states. Performance follows
-  Intel's hardware P-states (HWP) or AMD's CPPC.
+Keep the validated ACPI table parser. Evaluate ACPICA and uACPI for
+firmware methods needed by battery, lid, buttons, embedded controller,
+touchpad routing, thermal management and device power. The limited `\_S5`
+reader can retire once the replacement passes existing shutdown tests.
 
-## Reliability and diagnostics
+Keep the i8042 keyboard. Add USB HID keyboards and mice through xHCI,
+then the Dell's HID over I2C touchpad through LPSS and GPIO. Plan for
+s2idle on this Dell. Coordinate device suspension, wake sources, clock
+continuity and CPU idle states. Choose CPU power controls by capability.
 
-- **Crash reports** stay, now naming the CPU. Other CPUs are stopped first.
-- **Kernel safety.** The kernel never trusts a program's pointer or length.
-  No memory is both writable and executable.
-- **Testing.**
-  - Logic is tested on the host, including corrupted input for every parser
-    of untrusted data.
-  - QEMU suites boot the real kernel with one and with several CPUs.
-  - The Dell is tested at milestone boundaries. Each kind of evidence is
-    reported separately.
-- **Performance.** Measure before optimizing. The latency benchmark
-  described in DESIGN.md is the first measurement to build.
+## Reliability and responsiveness
+
+Keep host tests for parsers, state machines and failure cases. Boot the
+real kernel in QEMU with one and several CPUs. Test missing devices,
+resource exhaustion and recovery. Record physical results separately
+with the numbered image and kernel ID. Preserve the USB hardware report
+before normal interrupt, keyboard and storage startup.
+
+Use a familiar task as the check. Can I keep typing while another
+program computes or saves? Does my draft survive a failed save? Can I
+get back to the console? [Measure when a comparison can guide a change](DESIGN.md#when-to-measure-performance).
+Keep speed targets tied to a demonstrated need.
 
 ## Build
 
-- Stable Rust for the kernel, the shared library and programs.
-- Clang for ported C. Assembly stays at the smallest necessary boundary.
-- One Cargo workspace grows a user library and program crates beside the
-  kernel. The first programs travel as Limine modules. Later programs come
-  from the filesystem.
-- Make remains the entry point, with numbered builds as today.
+Keep stable Rust, small assembly boundaries and Clang for ported C when
+needed. Make remains the entry point. Preserve [numbered builds](REFERENCES.md#identify-a-build)
+and matching symbols as the workspace expands to include applications.
 
 ## What today's code becomes
 
-| Area | Today | Verdict |
+| Today | Keep or change | When |
 | --- | --- | --- |
-| Boot | Limine loads one ELF through UEFI | Keep |
-| Descriptors and exceptions | One GDT, TSS and IDT, separate exception stacks, crash reports | Evolve: one set per CPU |
-| Physical memory | Single-owner bitmap frame allocator | Evolve: shared safely between CPUs, contiguous runs, per-CPU caches when measured |
-| Kernel page tables | Own tables, no page both writable and executable, direct map, guard pages | Keep, and add user address spaces, SMEP and SMAP, PCID |
-| Kernel heap | First-fit bitmap in a fixed window: a quarter of free RAM, at most 64 MiB | Evolve: grows on demand, size-class caches |
-| ACPI tables | Own validated parser for the tables in use | Keep |
-| AML | Reads `\_S5` without an interpreter | Stopgap: replaced by the interpreter |
-| Interrupt routing | xAPIC or x2APIC. The I/O APIC sends the timer and keyboard to the boot CPU, with a PIC fallback | Evolve: per-CPU APICs and MSI-X. The PIC stays diagnostic only |
-| Time | PIT ticks at 100 Hz. Waits count ticks or a TSC budget | Stopgap: replaced by the TSC clock and APIC timers (next task) |
-| Restart and power-off | ACPI reset register, i8042 reset, ACPI S5 | Keep. S5 values come from the interpreter later |
-| CMOS clock | Validated reader | Keep, for wall-clock time at boot |
-| Keyboard | i8042 with an interrupt queue, and a polled path for the hardware check | Keep, as one input driver of several |
-| PCI | Legacy configuration ports | Evolve: ECAM through MCFG |
-| NVMe | Polled, one command at a time, bounce buffer, read-only mode | Evolve: MSI-X, a queue pair per CPU, asynchronous requests |
-| Partition tables | GPT reader | Keep |
-| Disk format | Whole file tree in RAM, saved as one snapshot | Stopgap: replaced by the VFS and the RealOS filesystem |
-| File tree | RamFiles: 1,024 entries, ASCII files of up to 1 MiB | Stopgap: replaced by the VFS. Path parsing and document logic are reused |
-| Shell and editor | Built into the kernel | Become programs. The line editor and document logic are reused |
-| Console and video | Text cells on the UEFI framebuffer | Keep, as the recovery console |
-| Scenes | `sky` and `flight` in the kernel | Keep for now. They become programs later |
-| Tests | Host tests and QEMU smoke, crash and USB suites | Keep, and add runs with several CPUs |
+| UEFI, Limine and one kernel ELF | Keep. Plan processor handoff and retain boot module data safely. | v0.3 and v0.5 |
+| PIT ticks and cycle-budget waits | Temporary. Replace with monotonic deadlines and local timers. | v0.3 |
+| Single-CPU descriptors, heap, frame allocation and crash path | Keep tested logic. Protect shared state and add per-CPU stacks and reporting. | Before simultaneous CPU access in v0.3 |
+| Kernel page tables and guards | Keep. Add shared mapping rules, invalidation and process address spaces. | v0.3 through v0.5 |
+| APIC routes, PIC fallback and keyboard queue | Keep diagnostics. Add safe wakeups and device-independent events. | v0.4 through v0.6 |
+| Built-in shell, editor, `sky` and `flight` | Reuse editing and drawing code in programs. Retain a small kernel recovery console. | First programs in v0.5, everyday tools in v0.6 |
+| `RamFiles` owns text and the current directory | Temporary coupling. Keep drafts in the editor, move directories to processes and bytes to the VFS. | v0.6 |
+| Polled QEMU NVMe and legacy PCI access | Evolve into asynchronous block I/O, ECAM and interrupt-driven NVMe. Keep read-only enforcement. | v0.7 |
+| GPT and whole-tree snapshots | Keep GPT. Keep snapshots as a test backend until another format passes recovery tests. | v0.7 |
+| ACPI tables, restart, CMOS clock and `\_S5` | Keep validated readers and power controls. Replace limited AML support after hardware parity. | v0.9 |
+| Framebuffer console and keyboard check | Keep for recovery, including after a compositor failure. | Through v1.0 |
+| Host, smoke, crash and USB suites | Keep. Extend each as its subsystem changes. | Every milestone |
 
 ## Licensing
 
-The project has no license yet. That is the owner's decision, and it
-matters before significant ported code arrives. Until then, copy only code
-under permissive licenses such as MIT, BSD, Apache-2.0, ISC or zlib, and
-keep its notices in `licenses/`. GPL code may be read to understand
-hardware, but not copied.
+The owner has yet to choose a project license. Until then, copy only
+permissively licensed code such as MIT, BSD, Apache-2.0, ISC or zlib,
+record the source revision and keep notices in `licenses/`. Study GPL
+code for hardware behavior without copying it.
 
 ## Decision log
 
-| Date | Decision | Status |
+A decision gives future work a constraint. A proposal needs evidence or
+owner review before adoption. Record the reason when a decision changes.
+
+| Date | Status | Direction and reason |
 | --- | --- | --- |
-| 2026-12-15 | Target modern Intel and AMD PCs about as new as the Dell. No legacy hardware support | Owner |
-| 2026-12-15 | Do it right: foundations before features, stopgaps labeled | Owner |
-| 2026-12-15 | Monolithic kernel with drivers inside, like Linux | Owner |
-| 2026-12-15 | Own system interface: handles, spawn, familiar conventions, no Linux ABI. Rust user library first | Agent, delegated by the owner |
-| 2026-12-15 | Reading the Dell's SSD is allowed. Writing or erasing it needs the owner's go-ahead | Owner |
-| 2026-12-15 | Until the owner chooses a project license, copy only permissively licensed code | Agent default |
-| 2026-12-15 | Limine starts the other CPUs at boot | Proposed |
-| 2026-12-15 | RealOS-native copy-on-write filesystem, plus FAT32 for the EFI partition | Proposed |
-| 2026-12-15 | Port ACPICA or uACPI rather than write an AML interpreter | Proposed |
+| 2026-12-15 | Owner | Build for modern Intel and AMD PCs. Discover features so the Dell can remain a reference without becoming a requirement. |
+| 2026-12-15 | Owner | Keep a modular monolithic Rust kernel with drivers inside. Preserve useful behavior while replacing temporary code incrementally. |
+| 2026-12-15 | Accepted | Native handles, explicit spawn and a Rust library first. Enable source ports without promising Linux binary compatibility. |
+| 2026-12-15 | Owner | Reading the Dell SSD is allowed. Writes and erasure need approval at the time. |
+| 2026-12-15 | Accepted | Prove isolated programs before physical storage. Use rights from the first handles and share event semantics across applications and drivers. |
+| 2026-12-15 | Accepted | Keep storage replaceable and plan rollback before installation so upgrades can preserve work. |
+| 2026-12-15 | Owner | Preserve responsiveness. Measure against a meaningful comparison when it informs a decision. Avoid arbitrary speed targets. |
+| 2026-12-15 | Interim | Keep third-party code permissive pending a project license. |
+| 2026-12-15 | Proposed | Use Limine for secondary CPU startup after validating the handoff. |
+| 2026-12-15 | Proposed | Use FAT32 for EFI and evaluate a native copy-on-write filesystem alongside existing options for data. |
+| 2026-12-15 | Proposed | Port an existing AML interpreter to limit firmware maintenance. |
 
 ## Open questions
 
-- The project license.
-- The RealOS filesystem's on-disk design.
-- ACPICA or uACPI.
-- Whether to port Rust's standard library.
-- When to use the IOMMU.
-- When networking matters. Ethernet is simpler than Wi-Fi, which needs
-  firmware files.
+- Which project license and AML interpreter fit the project?
+- Which disk format, recovery tools and boot selection mechanism should ship?
+- Which first software ports merit a C library or Rust `std` target?
+- Which devices need IOMMU isolation first? When should networking, audio
+  and GPU acceleration join the roadmap?

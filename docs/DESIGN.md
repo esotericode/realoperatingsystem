@@ -155,9 +155,10 @@ Capture a failure before restarting. Keep raw device reports local.
 ## Boot and memory discovery
 
 In one Make invocation the ordinary and USB images share a kernel ELF.
-The USB hardware check performs discovery and page-table setup, draws a
-static report and halts before interrupt routing, keyboard or timer setup.
-The other entries can activate drivers.
+The USB hardware check performs discovery, sets up the page tables and
+tries [clock calibration](#clock). It draws a static report and halts
+before interrupt routing, keyboard setup or periodic timer interrupts.
+The keyboard check skips calibration entirely.
 
 Limine base revision 4 maps the ACPI tables. Check the entire span against
 the memory map before reading even a header. Bound lengths, verify checksums
@@ -198,6 +199,95 @@ checks via the CPU interrupt stack table. A sixth stack runs the final
 reporter. Guards become active at the root switch and catch accesses to the
 guard pages. A jump over an entire guard can still corrupt adjacent memory.
 
+## Clock
+
+The first use of the clock is a boot check. If the timer interrupt never
+arrives, the kernel still needs a way to stop waiting. Later, a program
+waiting for input should let the CPU sleep without losing track of time.
+The boot CPU now reads the time stamp counter (TSC). The 100 Hz PIT
+interrupt still wakes the CPU for `flight` and input waits. Delaying or
+missing that interrupt no longer changes the measured duration.
+
+### Processor and time source
+
+[Processor detection](../src/cpu.rs) respects each CPUID leaf limit.
+The kernel names a missing long mode, NX or TSC feature before its first
+TSC read. The page-table switch also checks four-level paging, write
+protection and NX enablement. In `cpu`, `Switched on` comes from control
+registers and MSRs. `Present` includes capabilities with no enable bit.
+The instruction flags describe hardware support alone.
+
+The [kernel clock](../kernel/clock.rs) captures the epoch after the
+processor check, then establishes the rate after switching page tables.
+The rate belongs to the counter. A CPU changing its execution speed need
+not change the TSC rate.
+
+1. CPUID leaf 15h supplies crystal Hz times numerator divided by
+   denominator. Require both ratio fields. Only on Intel with a valid
+   ratio and no crystal frequency, allow the base MHz from leaf 16h as
+   a labeled estimate. Reject rates outside 100 MHz to 10 GHz as suspect
+   input for this PC class. These bounds never supply a missing rate.
+2. Check the rate against the ACPI high precision event timer (HPET).
+   Validate the table, register address and counter period. Use the low
+   32 bits over a short window and account for wrap. Start a stopped
+   block only if no comparator interrupt or legacy takeover would be
+   enabled. Restore its enable state even on failure.
+3. If HPET is missing or unusable, count down PIT channel 2 with the
+   speaker muted. Leave channel 0 for normal interrupts. Restore the
+   speaker and gate controls after the probe. A low output followed by a
+   rise after loading both bytes distinguishes a countdown from stale
+   status. The probe owns channel 2 and leaves it in mode 0.
+4. Use the CPUID rate if the measured range contains it. If they
+   disagree, prefer the repeatable measurement and show both rates.
+   Without a measurement, flag a usable CPUID rate as unconfirmed. With
+   neither source, or a TSC that fails to advance, leave the clock
+   unavailable. The USB report can explain this before interrupt setup.
+   The shell stops with a diagnostic because device deadlines need time.
+
+[Measurement bounds](../src/clock.rs) include the cycles bracketing each
+read or write and one reference tick of quantization or load phase.
+Serializing CPUID instructions surround the calibration TSC reads. Three
+roughly 10 ms trials must have a common interval. At least two must
+individually bound the midpoint within 1,000 parts per million on either
+side, as must their intersection with the remaining trial. That uncertainty
+amounts to about 5 ms over a five-second controller wait, half a tick of
+the old time base. This is a check on sampling error. It cannot establish
+the reference oscillator's accuracy or detect two clocks drifting together.
+The nominal picoseconds per count in `cpu` describe the scale of the TSC.
+Actual read resolution can be coarser.
+
+### Callers and failure behavior
+
+Use an `Instant` for an absolute deadline and `Duration` for an interval.
+Divide whole seconds and the remainder separately, round down to
+nanoseconds, saturate on overflow and clamp stale readings to the latest
+instant. Early crash reports omit elapsed time until a rate is available.
+NVMe and power waits poll once more at the deadline. Each reference probe
+has a separate read limit. If the calibrated clock later stops advancing
+for 65,536 consecutive polls, a timed wait reports a clock failure.
+This guard has no conversion to seconds.
+
+`flight` keeps its existing 20 ms frame interval, preserves the next
+deadline across small delays and skips accumulated frames if necessary.
+The [next step](ROADMAP.md#next-task) changes how the CPU wakes up.
+No other CPU runs yet. A missing invariant flag is visible in `cpu`.
+A boot measurement cannot rule out later rate changes, suspend effects
+or cross-CPU offsets. Check these before relying on migration or resume.
+
+### Evidence
+
+Host tests cover CPUID limits, missing features, control bits, bad ACPI
+tables, noisy or stuck counters, rollover of the HPET low word, stale
+reads, deadline overflow and decades of elapsed time.
+In QEMU, bracket each `uptime` read with host monotonic timestamps around
+the Enter key and the reply. The two brackets give bounds on elapsed
+time. Allow 1 ms for truncation and, for the separate CMOS comparison,
+one second for its precision plus the observed separation of commands.
+Exercise both references. Remove the periodic timer independently to
+check the boot timeout and remove both references to check the report.
+See the [hardware sources](REFERENCES.md#processor-startup-and-timekeeping).
+Physical calibration still needs a Dell test.
+
 ## Interrupt delivery
 
 The shell respects the existing local APIC mode. Use the x2APIC path
@@ -207,10 +297,11 @@ during APIC use. Before committing either route, an unsupported configuration
 can select the PIC if ACPI advertises it or platform discovery failed on
 this PC target. `irq=pic` explicitly selects the fallback. `irq=apic`
 turns failure to prepare APIC routing into a diagnostic. Once committed,
-require two timer ticks within a bounded cycle budget. A timeout halts with
+require two timer ticks within two seconds of monotonic time. This catches a
+missing interrupt before the first idle halt. A timeout stops the kernel with
 a report identifying the controller. Avoid live rerouting after a failure.
 
-The PIT requests 100 Hz. Uptime counts delivered ticks. IRQ1 is the only
+The PIT requests 100 Hz to wake the CPU. IRQ1 is the only
 producer of scan codes in the shell queue. The foreground is the only
 consumer. The empty check runs with interrupts disabled, followed by
 `sti` and `hlt` together when idle to avoid missing a wakeup. Preserve
@@ -220,8 +311,8 @@ that ordering or revisit the design when adding more CPUs or tasks.
 
 On this Dell, Linux identifies a translated PS/2 keyboard on IRQ1 with
 the standard ports even though the FADT 8042 bit is clear. Keep the
-automatic report passive. In the shell or explicit keyboard check, a clear
-flag permits a bounded handshake on PC-compatible machines only. Reject
+automatic report passive with respect to the keyboard. In the shell or
+explicit keyboard check, a clear flag permits a bounded handshake on PC-compatible machines only. Reject
 floating, inactive or stuck status ports and require repeatable controller
 configuration reads before changing the ports. Require a scanning ACK,
 allow a stale menu key release, and bound resends. The PC flag is a
@@ -256,8 +347,8 @@ The default order follows Linux: the ACPI register first, then the i8042
 reset pulse (controller command 0xFE). The shell only starts after the
 i8042 handshake, so the fallback is always available there. The ACPI write
 waits up to half a second. The i8042 path pulses up to five times, waiting
-a tenth of a second after each. Waits count timer ticks with a cycle bound
-in case the timer has stopped. If the machine is still running, the shell
+a tenth of a second after each. The [monotonic clock](#clock) bounds both
+waits independently of interrupt delivery. If the machine is still running, the shell
 says so and the RAM files remain. `reboot acpi` and `reboot i8042` select
 a single method so a hardware test can tell which one works.
 
@@ -362,8 +453,8 @@ QEMU with exactly one `SHUTDOWN` event that the guest requested.
 ## Date and time
 
 `date` reads the PC's battery-backed CMOS clock (MC146818-compatible) on
-demand. It is independent of `uptime`, which counts timer ticks since the
-shell started. There is no time zone and no clock setting. Other systems on
+demand. It is independent of `uptime`, which measures elapsed time since
+the processor check. There is no time zone and no clock setting. Other systems on
 the same PC may keep the clock in local time (Windows) or UTC (Linux).
 RealOS prints what the clock holds and says so.
 
@@ -711,11 +802,10 @@ revisits the first two when NVMe moves to MSI-X and ECAM.
   enables it with Set Features (feature 0Dh), which `nvme::permitted`
   refuses. Show the requested size when the physical driver arrives.
   Revisit allocation if a real workload warrants the memory cost.
-- **Timeouts before the timer.** `hardware::wait` counts timer ticks or,
-  without a timer, a TSC budget that assumes at most 10 GHz. In the
-  hardware check, which runs before the timer starts, a 5-second limit
-  stays bounded but can last about 20 seconds at 2.5 GHz. The planned
-  [clock](ROADMAP.md#v030-time-and-multiple-cores) replaces both with calibrated deadlines.
+- **Timeouts before timer interrupts.** The [monotonic clock](#clock)
+  provides elapsed time before the first interrupt. A future read-only
+  probe must still skip the device if calibration fails. The USB report
+  must remain available.
 
 ### Verification
 

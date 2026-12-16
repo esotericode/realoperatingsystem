@@ -4,8 +4,8 @@
 //! This module owns the firmware-described ACPI fixed registers: the reset
 //! register, PM1 status and control, and the SMI command port. It only
 //! touches ports copied from validated FADT fields.
-use crate::hardware::{self, HZ, Serial, wait};
-use core::{arch::asm, fmt::Write};
+use crate::hardware::{self, Serial, wait};
+use core::{arch::asm, fmt::Write, time::Duration};
 use realos::{
     acpi::SoftOff,
     i8042::Failure,
@@ -33,13 +33,13 @@ pub fn restart(step: Restart) -> Result<(), Failure> {
             // ACPI 6.6 section 4.8.3.6. The register resets the system.
             out8(register.port, register.value);
             // Linux waits 15 ms because some platforms reset late.
-            wait(HZ / 2, || false);
+            wait(Duration::from_millis(500), || false);
         }
         Restart::I8042 => {
             // Linux pulses up to ten times. Some controllers miss the first.
             for _ in 0..5 {
                 hardware::pulse_reset()?;
-                wait(HZ / 10, || false);
+                wait(Duration::from_millis(100), || false);
             }
         }
     }
@@ -63,7 +63,7 @@ pub fn power_off(s: SoftOff) -> &'static str {
     };
     if let Some(mode) = switch {
         out8(mode.port, mode.enable);
-        if !wait(3 * HZ, || {
+        if !wait(Duration::from_secs(3), || {
             let value = read_control(s, in16);
             value != u16::MAX && value & SCI_EN != 0
         }) {
@@ -75,7 +75,9 @@ pub fn power_off(s: SoftOff) -> &'static str {
     // Return the firmware to the mode it chose (section 16.3.4).
     if let Some(mode) = switch {
         out8(mode.port, mode.disable);
-        if !wait(3 * HZ, || read_control(s, in16) & SCI_EN == 0) {
+        if !wait(Duration::from_secs(3), || {
+            read_control(s, in16) & SCI_EN == 0
+        }) {
             return "still running in ACPI mode";
         }
     }
@@ -103,6 +105,6 @@ fn request_sleep(s: SoftOff) -> &'static str {
             out16(p.control, sleep_control(control, p.sleep_type) | enable);
         }
     }
-    wait(HZ, || false);
+    wait(Duration::from_secs(1), || false);
     "still running after the request"
 }

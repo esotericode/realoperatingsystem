@@ -25,7 +25,7 @@ checksum = "09b7b72dee69e4110d1b91fb8d497c1b74a54082da5738dff84136142c4f767b"
 
 [[package]]
 name = "realos"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "limine",
  "noto-sans-mono-bitmap",

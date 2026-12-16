@@ -99,7 +99,7 @@ Keep firmware dumps in the ignored `raw/` folder, never in Git.
 
 ## Processor startup and timekeeping
 
-These references support the [planned changes](ROADMAP.md#v030-time-and-multiple-cores).
+These references cover the [boot clock](DESIGN.md#clock) and [processor startup](ROADMAP.md#v030-time-and-multiple-cores).
 
 - The Limine protocol specifies where [response structures live](https://github.com/limine-bootloader/limine-protocol/blob/877c2d4c50e170575f8b8e7fbf7b8fa89b1dc157/PROTOCOL.md#L102-L103)
   and how to [release a parked processor](https://github.com/limine-bootloader/limine-protocol/blob/877c2d4c50e170575f8b8e7fbf7b8fa89b1dc157/PROTOCOL.md#mp-multiprocessor-feature).
@@ -114,6 +114,17 @@ These references support the [planned changes](ROADMAP.md#v030-time-and-multiple
   [native_calibrate_tsc](https://github.com/torvalds/linux/blob/v6.18/arch/x86/kernel/tsc.c#L659-L735)
   demonstrates an Intel-specific fallback using base MHz with a valid
   ratio. Do not generalize it to every CPU.
+- The [IA-PC HPET specification 1.0a](https://www.intel.com/content/dam/www/public/us/en/documents/technical-specifications/software-developers-hpet-spec-1-0a.pdf)
+  covers the register block, period, enable bit, interrupt routing and main
+  counter in sections 2.1 and 2.3. Section 3.2.4 defines the ACPI HPET table.
+  RealOS accepts a 1 KiB block on a 1 KiB boundary.
+- The [Intel 8254 data sheet, mode 0](https://www.scs.stanford.edu/26sp-cs212/pintos/specs/8254.pdf#page=11)
+  describes the load edge and terminal count. In [QEMU's PIT model](https://github.com/qemu/qemu/blob/v11.1.4/hw/timer/i8254.c#L127-L195),
+  `pit_ioport_write` loads a two-byte count only on the high byte.
+  Observe the low-to-high transition after that write.
+- Intel SDM volume 2 covers `RDTSC` and the serializing `CPUID` instruction.
+  [AMD's discussion of dispatch serialization](https://www.amd.com/content/dam/amd/en/documents/processor-tech-docs/programmer-references/software-techniques-for-managing-speculation.pdf#page=4)
+  explains why assuming a serializing `LFENCE` is insufficient.
 - QEMU 11.1.4's TCG accelerator cannot report the invariant TSC flag.
   `-cpu max,+invtsc` warns that TCG doesn't support it. The QEMU suites
   therefore exercise the path without the flag. The Dell reports it.
@@ -241,9 +252,9 @@ The tests cover two panic stages, an invalid instruction,
 a null read, a kernel stack guard, a double fault during page-fault entry,
 writes to code and descriptor memory, stack execution, an absent
 direct-map alias, the heap guard and allocation failure. The regular ELF
-has no injection switches. Three more
-boots use that regular kernel with a missing keyboard controller, missing
-timer or QEMU-injected NMI. The tests check the report, matching build,
+has no injection switches. Five more boots use that regular kernel with a hidden TSC,
+no calibration sources, a missing keyboard controller, a missing periodic
+timer or a QEMU-injected NMI. The tests check the report, matching build,
 screen stability and applicable source addresses or linker symbols.
 
 The entry stack label comes from the address of the actual saved frame.

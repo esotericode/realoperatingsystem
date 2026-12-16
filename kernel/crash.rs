@@ -125,10 +125,10 @@ impl Report {
             MUTED,
             false,
             format_args!(
-                "Build     {}   /   {:016x}   /   {} ticks",
+                "Build     {}   /   {:016x}   /   {}",
                 env!("REALOS_VERSION"),
                 boot::build_id(),
-                hardware::ticks()
+                Uptime(crate::clock::uptime())
             ),
         );
         self.line(
@@ -139,6 +139,15 @@ impl Report {
         );
         let _ = writeln!(Serial, "REPORT COMPLETE");
         hardware::halt()
+    }
+}
+struct Uptime(Option<core::time::Duration>);
+impl fmt::Display for Uptime {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        match self.0 {
+            Some(d) => write!(f, "{}.{:03} s", d.as_secs(), d.subsec_millis()),
+            None => f.write_str("before the clock"),
+        }
     }
 }
 impl Write for Report {

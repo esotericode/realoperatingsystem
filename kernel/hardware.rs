@@ -4,6 +4,7 @@ use core::{
     arch::{asm, global_asm},
     fmt,
     sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering::*},
+    time::Duration,
 };
 
 global_asm!(include_str!("irq.S"));
@@ -59,11 +60,10 @@ pub fn halt() -> ! {
     }
 }
 
+// The PIT's periodic interrupt wakes the idle CPU until deadline timers
+// replace it (roadmap v0.3, step 2). Time comes from crate::clock.
 static TICKS: AtomicU64 = AtomicU64::new(0);
-pub const HZ: u64 = 100;
-pub fn ticks() -> u64 {
-    TICKS.load(Relaxed)
-}
+const TICK_HZ: u64 = 100;
 
 #[unsafe(no_mangle)]
 extern "C" fn timer_interrupt() {
@@ -162,23 +162,47 @@ pub fn read_clock(century: Option<u8>) -> Result<realos::rtc::Registers, &'stati
     Err("clock kept changing")
 }
 
-/// Poll until `done` or the tick budget runs out. The shell runs with
-/// interrupts enabled and verified the timer at boot. Also bound the wait
-/// by cycles, allowing up to 10 GHz, in case the timer has stopped.
-pub fn wait(limit: u64, mut done: impl FnMut() -> bool) -> bool {
-    let start = ticks();
-    // SAFETY: x86-64 target with TSC, ring 0.
-    let cycles = unsafe { core::arch::x86_64::_rdtsc() };
-    let budget = limit * (10_000_000_000 / HZ);
-    while ticks().wrapping_sub(start) < limit
-        && unsafe { core::arch::x86_64::_rdtsc() }.wrapping_sub(cycles) < budget
-    {
-        if done() {
-            return true;
-        }
-        core::hint::spin_loop();
+/// Poll until `done` holds or `limit` passes. The clock runs from the TSC,
+/// so a wait ends even without interrupts. Called after calibration.
+pub fn wait(limit: Duration, done: impl FnMut() -> bool) -> bool {
+    realos::clock::wait_until(crate::clock::now, crate::clock::after(limit), done)
+        .expect("cannot time device wait")
+}
+
+/// TSC readings taken just before and just after an event.
+pub type Bracket = (u64, u64);
+
+/// Count PIT channel 2 down from `count` in mode 0 and time it with `tsc`.
+/// Returns the TSC readings around the count's last write and around the
+/// output's rise. Port 0x61 bit 0 gates counter 2, bit 1 drives the
+/// speaker, bits 2 and 3 enable NMI sources and bit 5 reads counter 2's
+/// output (Intel 8254 datasheet, mode 0; Intel 500 Series chipset
+/// datasheet, NMI Status and Control). Bounded even with a stalled TSC.
+pub fn pit_countdown(
+    count: u16,
+    tsc: impl Fn() -> u64,
+    polls: u32,
+) -> Result<(Bracket, Bracket), &'static str> {
+    let saved = input(0x61);
+    if saved == 0xff {
+        return Err("no PIT status port");
     }
-    done()
+    // Gate on, speaker off, NMI enables unchanged.
+    out(0x61, (saved & 0x0c) | 0x01);
+    // Channel 2, low then high byte, mode 0, binary. The control word
+    // drives the output low until the count runs out.
+    out(0x43, 0xb0);
+    out(0x42, count as u8);
+    let before = tsc();
+    out(0x42, (count >> 8) as u8);
+    let after = tsc();
+    // Only test OUT after both bytes are loaded. QEMU still presents
+    // the previous count between writes. Require a low then a high.
+    let result = realos::clock::poll_edge(tsc, || input(0x61) & 0x20 != 0, polls)
+        .map(|rise| ((before, after), rise))
+        .ok_or("no PIT channel 2 transition");
+    out(0x61, saved & 0x0f);
+    result
 }
 
 /// Sleep until the next decoded key press.
@@ -267,7 +291,7 @@ pub fn init(machine: &crate::platform::Discovery, memory: &mut crate::memory::Me
 
     init_keyboard(machine, true);
     boot::enter(Stage::Timer);
-    let reload = (1_193_182 / HZ) as u16;
+    let reload = (1_193_182 / TICK_HZ) as u16;
     out(0x43, 0x34);
     out(0x40, reload as u8);
     out(0x40, (reload >> 8) as u8);
@@ -277,18 +301,12 @@ pub fn init(machine: &crate::platform::Discovery, memory: &mut crate::memory::Me
     }
     // IDT is installed and only the timer and keyboard are unmasked.
     unsafe { asm!("sti", options(nostack)) }
-    // Avoid entering a permanent HLT wait with a dead timer route. Use
-    // a generous cycle budget independent of the IRQs being tested.
-    // SAFETY: x86-64 target with TSC, ring 0.
-    let start = unsafe { core::arch::x86_64::_rdtsc() };
-    while ticks() < 2 {
-        let now = unsafe { core::arch::x86_64::_rdtsc() };
-        assert!(
-            now.wrapping_sub(start) < 4_000_000_000,
-            "No timer ticks via {}",
-            crate::apic::name()
-        );
-        core::hint::spin_loop();
-    }
+    // Avoid entering a permanent HLT wait with a dead timer route. The
+    // TSC clock is independent of the interrupt being tested.
+    assert!(
+        wait(Duration::from_secs(2), || TICKS.load(Relaxed) >= 2),
+        "No timer ticks via {}",
+        crate::apic::name()
+    );
     let _ = writeln!(Serial, "[irq] timer verified");
 }

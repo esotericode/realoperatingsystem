@@ -1,13 +1,17 @@
 # RealOS roadmap
 
-**Next task — [CPU capabilities and a monotonic clock](#next-task).**
+**Next task — [Wake the CPU on a key or a deadline](#next-task).**
 The first major demonstration is three independent
 programs sharing the machine. We should be able to type in the editor,
 see stars move and stop a calculation without losing the draft.
 
 ## Where RealOS stands
 
-**v0.2.0 is complete.** RealOS boots through UEFI and Limine. The shell,
+**v0.3 step 1 works in QEMU.** The [boot clock](DESIGN.md#clock) supplies
+elapsed time for `uptime`, animation and driver deadlines. `cpu` explains
+the selected rate. The PIT still wakes the CPU periodically.
+
+RealOS boots through UEFI and Limine. The shell,
 editor and drivers run on a single CPU in the kernel. QEMU can save a
 note to its data disk, shut down and read it after a cold boot. Later
 work added read-only GPT listing in QEMU. The Dell has booted from USB,
@@ -48,57 +52,37 @@ start as soon as the relevant driver interfaces exist.
 
 ## Next task
 
-**Step 1. CPU capabilities and a monotonic clock.** The current
-[wait loop](../kernel/hardware.rs) counts PIT ticks and uses a cycle
-budget that assumes a maximum clock rate. An early device timeout depends
-on CPU frequency. Replace that assumption with elapsed time. The same
-clock will serve the scheduler, animation and driver deadlines.
+**Step 2. Wake the CPU on a key or a deadline.** The clock can tell
+[`flight`](../kernel/flight.rs) when a frame is due. The current
+[`hardware::next`](../kernel/hardware.rs) still relies on periodic PIT
+interrupts to wake up. Remove that dependency on the normal APIC path.
 
-**What the owner can try.** Run `cpu` to see hardware capabilities,
-enabled features, the chosen time source and how its frequency was
-determined. Run `uptime` for elapsed time including milliseconds. Keep
-the USB hardware report useful if clock calibration fails.
+- Start in [local APIC setup](../kernel/apic.rs), [interrupt entry](../kernel/irq.S)
+  and the [boot CPU clock](../kernel/clock.rs). Give the local timer a
+  vector and an acknowledgment path. Prefer TSC deadline when supported
+  and suitable, with a calibrated one-shot alternative. Prove the
+  one-shot path in QEMU. Bound the boot delivery check with the clock.
+- Let a caller request a key alone or a key until an absolute deadline.
+  With interrupts masked, check the queue and time, arm the timer,
+  recheck and use the existing `sti` and `hlt` sequence. Handle an
+  already expired deadline, an unrelated wake and a pending interrupt
+  after cancellation. Keep drawing and input decoding in the foreground.
+- Migrate `flight` and the idle shell. Keep the explicit PIC path,
+  the USB report without a keyboard or reference timers and the
+  polled keyboard check. Update the no-PIT crash case when that guest
+  can legitimately wake via the APIC. Preserve a real failed-delivery test.
 
-- **Separate detection from policy.** Reuse the CPUID calls in
-   [diagnostics](../kernel/diagnostics.rs). Decode features in `src/`
-   with host tests. Distinguish CPU support from enabled paging and
-   control-register state. Check the [hardware baseline](ARCHITECTURE.md#hardware-baseline)
-   early and name any missing requirement. Show optional features and
-   fallbacks. Keep a diagnostic path before keyboard and timer interrupts.
-- **Build the clock.** Give callers monotonic instants, durations and
-   deadlines. Isolate counter conversion and source selection in host-tested
-   Rust. Test rounding, overflow, stale readings and invalid frequency
-   data. Nanoseconds are the unit of the interface. Report actual clock
-   resolution separately when known.
-- **Select a time source.** Use valid CPUID 15h ratio and crystal
-   data where applicable. Treat 16h base frequency only as a qualified
-   estimate. Calibrate against HPET or poll PIT channel 2 if available.
-   Bound every probe independently of the timer being tested. Check
-   repeatability and source reliability before preferring a measurement
-   over firmware data. Record the reason for any tolerance. Cover a TSC
-   without the invariant flag, unavailable reference hardware and a
-   stalled reference. See [timekeeping references](REFERENCES.md#processor-startup-and-timekeeping).
-- **Migrate users.** Replace tick-based waits in [power](../kernel/power.rs)
-   and [NVMe](../kernel/disk.rs), then change [uptime](../kernel/main.rs)
-   and [flight](../kernel/flight.rs). Keep the periodic wakeup until
-   [deadline timers](#v030-time-and-multiple-cores), step 2 of v0.3,
-   supply an actual deadline interrupt. Retain the independent
-   boot check for a timer interrupt that never arrives.
-
-**Evidence.** Host tests exercise valid, missing and noisy inputs and long
-uptimes. In QEMU check elapsed time against an independent reference,
-justify any tolerance from the reference's precision and test timeout
-behavior. Run the [existing suites](../AGENTS.md#verify-the-change)
-including the no-keyboard, no-PIT USB report. Record the Dell's selected
-source at the next physical test. Keep calibration accuracy distinct from
-a [performance comparison](DESIGN.md#when-to-measure-performance).
+**Evidence.** Check deadline conversion, cancellation and wakeup races on
+the host. Boot a normal APIC shell with the periodic PIT disabled. Check
+that idle input waits leave no periodic timer armed, stars still move
+without typing and Esc returns to a responsive prompt. Exercise the
+legacy PIC separately. Run the [full suites](../AGENTS.md#verify-the-change).
+Keep the [single-CPU reference build](#single-cpu-clock) for comparison.
 
 ## v0.3.0 Time and multiple cores
 
-1. **Clock.** Establish the monotonic clock. Before changing
-   scheduling, preserve a numbered single-CPU build and a repeatable
-   typing scenario. Reuse existing tests. Optional timing can answer a
-   later regression question without becoming a release condition.
+1. **Clock.** [Done in QEMU](#single-cpu-clock). Check the Dell's selected
+   rate and source during the [next hardware session](#pending-hardware-session).
 2. **Deadline timers.** Use a local APIC deadline or one-shot interrupt.
    Allow a wait for either a key or a deadline. Today `flight` calls
    `hardware::next`, which can halt until an interrupt. Test that stars
@@ -294,22 +278,26 @@ The following approach is provisional.
 
 ## Pending hardware session
 
-`v0.2.0-b0026` is the v0.2.0 release. Its checks below are optional.
-The read-only drive work after this release runs only in QEMU.
-If the owner tries it, record the results with the image number and
-kernel ID in the [hardware record](DESIGN.md#hardware-record).
+Use `v0.2.1-b0034`, displayed kernel ID `8cfe7815194f73eb`. The latest
+confirmed Dell test remains b0023. Physical NVMe access remains deferred.
+Files on the Dell still last for one boot.
 
-Displayed kernel ID `61831e55829302b5`. This build passed all host tests,
-formatting, Clippy and the QEMU smoke, crash and USB suites.
+1. Photograph the default **hardware check**, including the build ID,
+   `Monotonic` and `Power off` lines. The report stops by design.
+2. Restart, select **RealOS shell** and run `cpu`. Capture the clock,
+   TSC rate, sampling and fallback lines. Run `uptime` twice several
+   seconds apart. Try `flight` without typing and press Esc to return.
+3. Optional checks from v0.2.0 are still useful. Run `edit test.txt`,
+   type a line and press Esc twice. Check for `Discarded. test.txt was
+   not created.` When done, try `shutdown` and confirm with Y.
 
-1. Boot the **hardware check** and photograph the `Power off` line. The
-   b0023 test did not record it.
-2. In the shell, run `edit test.txt`. The title should say `New`. Type a
-   line, press Esc twice and check that the shell says `Discarded. test.txt
-   was not created.`
-3. Run `shutdown` and press Y to confirm the power-off again.
+Record actual results with the build ID in the [hardware record](DESIGN.md#hardware-record).
 
 ## Completed
+
+The v0.2.0 release was `v0.2.0-b0026`, displayed kernel ID
+`61831e55829302b5`. It passed host checks and the QEMU smoke, crash and
+USB suites. Later development builds have their own numbers and IDs.
 
 ### v0.2.0
 
@@ -339,6 +327,27 @@ Done in QEMU after v0.2.0. The NVMe driver has a
 submission, and `disk` lists GPT partitions at 512 and 4,096 bytes per
 sector. `make smoke` checks four drives byte for byte. The
 [first physical read](#v070-storage) brings the same listing to the Dell's SSD.
+
+### Single-CPU clock
+
+`v0.2.1-b0034` is the single-CPU reference before deadline timers and
+scheduling. The kernel checks CPU features and uses the calibrated TSC
+independently of timer interrupts. Host tests cover the clock math and
+failure paths. The [smoke suite](../scripts/smoke.py) compares elapsed
+time against the host with HPET and with PIT channel 2, and verifies the
+animation moves with no key events. The USB and crash suites exercise
+missing timers and report a missing TSC.
+
+Build b0034 passed 126 regular host tests, formatting, Clippy, smoke,
+17 crash cases and all USB entries. Both optional host replays also ran
+with the QEMU DSDT and this build's USB partition table.
+
+To repeat the typing check, use `make smoke` on the same QEMU setup.
+Its first guest types and removes a character, revises a command using
+history, crosses the input queue boundary and reopens a 4,590-byte note.
+Keep the same inputs when adding competing work. Compare lost input,
+screen contents and the saved text. Investigate timing if a regression
+appears. See [when to measure](DESIGN.md#when-to-measure-performance).
 
 ## Maintaining this plan
 

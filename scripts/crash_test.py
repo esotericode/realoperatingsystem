@@ -39,8 +39,8 @@ def test(case, expected):
         image.unlink(missing_ok=True)
 
 
-def check_report(case, image, elf, machine, stage, expected):
-    vm = Machine(image, ROOT / f"{case}.log", machine=machine)
+def check_report(case, image, elf, machine, stage, expected, qemu_args=()):
+    vm = Machine(image, ROOT / f"{case}.log", machine=machine, qemu_args=qemu_args)
     try:
         if case == "nmi":
             vm.until("ready\n", timeout=25)
@@ -83,6 +83,10 @@ if __name__ == "__main__":
 
     # Remove real emulated devices, without fault-test code in the kernel.
     normal = TARGET / "x86_64-unknown-none/release/realos"
+    check_report("no-tsc", TARGET / "realos.img", normal, "q35", "Processor check",
+                 ("Processor lacks TSC.", "before the clock"), ("-cpu", "max,-tsc"))
+    check_report("no-clock", TARGET / "realos.img", normal, "q35,hpet=off,pit=off",
+                 "Clock calibration", ("No usable TSC calibration", "before the clock"))
     check_report("no-keyboard", TARGET / "realos.img", normal, "q35,i8042=off",
                  "i8042 keyboard setup", ("i8042 status port unavailable (0xff)",))
     check_report("no-timer", TARGET / "realos.img", normal, "q35,pit=off",

@@ -101,10 +101,12 @@ use core::{
 pub enum Stage {
     Entry,
     Display,
+    Processor,
     Memory,
     Platform,
     Paging,
     Heap,
+    Clock,
     Console,
     Interrupts,
     Keyboard,
@@ -112,13 +114,15 @@ pub enum Stage {
     Storage,
     Shell,
 }
-const STAGES: [&str; 12] = [
+const STAGES: [&str; 14] = [
     "Kernel entry",
     "Framebuffer setup",
+    "Processor check",
     "Boot memory map",
     "ACPI discovery",
     "Kernel page tables",
     "Kernel heap",
+    "Clock calibration",
     "Console setup",
     "Interrupt routing",
     "i8042 keyboard setup",
@@ -137,8 +141,9 @@ pub fn current() -> &'static str {
 pub fn stages() -> &'static [&'static str] {
     &STAGES[..=PHASE.load(Ordering::Acquire)]
 }
+/// The framebuffer was validated, so a fatal error can use it.
 pub fn has_video() -> bool {
-    PHASE.load(Ordering::Acquire) >= Stage::Memory as usize
+    PHASE.load(Ordering::Acquire) > Stage::Display as usize
 }
 
 pub fn build_id() -> u64 {

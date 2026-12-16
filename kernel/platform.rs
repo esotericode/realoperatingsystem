@@ -2,13 +2,17 @@
 //! spans for both headers and full tables before creating any byte slices.
 use crate::{
     boot,
+    clock::Calibration,
     console::{Console, Ink},
     hardware::{self, Serial},
     memory::Memory,
 };
 use core::{fmt::Write, ptr};
 use limine::memory_map::EntryType;
-use realos::acpi::{self, Platform, Tables};
+use realos::{
+    acpi::{self, Platform, Tables},
+    cpu::Processor,
+};
 
 pub type Discovery = Result<Platform, &'static str>;
 struct Firmware;
@@ -141,20 +145,32 @@ fn describe_tables(out: &mut impl Write, platform: &Discovery, limit: usize) {
 }
 
 /// First physical boot. Keep the report on screen without activating any
-/// interrupt controllers, the PIT or the keyboard. No shell input required.
-pub fn report(c: &mut Console, machine: &Discovery, memory: &Memory) -> ! {
+/// interrupt controllers, periodic ticks or the keyboard.
+pub fn report(
+    c: &mut Console,
+    machine: &Discovery,
+    memory: &Memory,
+    cpu: &Processor,
+    clock: &Calibration,
+) -> ! {
     c.background("Photograph this screen before restarting");
     c.text(Ink::Prompt, "RealOS");
     c.text(Ink::Heading, "    /    Hardware check");
     c.text(Ink::Dim, concat!("    v", env!("REALOS_VERSION"), "\n"));
     let _ = writeln!(
         c,
-        "{}    Build {:016x}    WP + NX\n",
+        "{}    Build {:016x}    WP + NX",
         boot::firmware(),
         boot::build_id()
     );
 
-    c.text(Ink::Command, "Display and memory\n");
+    c.text(Ink::Command, "\nProcessor, display and memory\n");
+    let _ = writeln!(
+        c,
+        "Processor      {}",
+        cpu.brand().unwrap_or(cpu.vendor_id())
+    );
+    let _ = writeln!(c, "Monotonic      {}", clock.summary());
     let (w, h) = (c.video.w, c.video.h);
     let _ = writeln!(
         c,
@@ -166,7 +182,15 @@ pub fn report(c: &mut Console, machine: &Discovery, memory: &Memory) -> ! {
         "Usable RAM     {} MiB at handoff",
         boot::usable_bytes() >> 20
     );
-    memory.status(c);
+    // Keep the version and build ID on the same screen as the result.
+    // If calibration failed, use the three allocator rows for its causes.
+    if clock.choice.is_some() {
+        memory.status(c);
+    } else {
+        for note in clock.notes().take(3) {
+            c.styled(Ink::Error, format_args!("{note}\n"));
+        }
+    }
 
     c.text(Ink::Command, "\nFirmware interrupt routes\n");
     describe_tables(c, machine, 1);
@@ -180,7 +204,10 @@ pub fn report(c: &mut Console, machine: &Discovery, memory: &Memory) -> ! {
     } else {
         c.text(Ink::Prompt, "\nHardware check complete.\n");
     }
-    c.text(Ink::Plain, "Stopped before keyboard and timer setup.\n");
+    c.text(
+        Ink::Plain,
+        "Stopped before keyboard and timer interrupts.\n",
+    );
     c.flush();
     let _ = writeln!(Serial, "[probe] complete");
     hardware::halt()

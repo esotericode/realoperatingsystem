@@ -34,6 +34,12 @@ def probe(vm, missing):
                   "Timer        GSI 2 ", "Keyboard     GSI 1 ", "Reset        I/O ",
                   "Power off    PM1a ", "Clock        CMOS RTC", *expected):
         assert token in log, log
+    if missing:
+        for token in ("Monotonic      Unavailable", "no CPUID leaf 15h", "no HPET table",
+                      "no PIT status port"):
+            assert token in log, log
+    else:
+        assert "Monotonic      TSC " in log and "measured by HPET" in log, log
     assert "[boot] Interrupt routing" not in log and "ready\n" not in log
     first = vm.pixels("usb-missing" if missing else "usb-probe")
     assert MINT in first[0] and MINT in first[1] and bytes.fromhex("ffcc89") in first[0]
@@ -77,6 +83,7 @@ def keyboard(vm):
     vm.key("ret")
     vm.until("Try the A key", timeout=20)
     assert f"Keyboard check    v{VERSION}" in vm.log()
+    assert "[boot] Clock calibration" not in vm.log()
     assert "[boot] Interrupt routing" not in vm.log() and "[boot] Timer setup" not in vm.log()
     vm.key("a")
     vm.until("0x1e    down    a")
@@ -90,7 +97,7 @@ def keyboard(vm):
 
 
 def test(mode, cpus, ram):
-    machine = {"missing": "q35,i8042=off,pit=off", "keyboard": "q35,pit=off"}.get(mode, "q35")
+    machine = {"missing": "q35,i8042=off,pit=off,hpet=off", "keyboard": "q35,pit=off,hpet=off"}.get(mode, "q35")
     vm = Machine(OUTPUT.resolve(), TARGET / f"usb-{mode}.log",
                  machine=machine, REALOS_USB="1", REALOS_CPUS=str(cpus), REALOS_RAM=ram)
     try:

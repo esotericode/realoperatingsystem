@@ -5,6 +5,8 @@ extern crate alloc;
 
 pub mod acpi;
 mod aml;
+pub mod clock;
+pub mod cpu;
 mod editor;
 pub mod files;
 pub mod frames;

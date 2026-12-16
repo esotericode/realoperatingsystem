@@ -6,7 +6,7 @@
 //! including the Dell's SSD, is listed and never touched beyond reading
 //! its PCI identity.
 use crate::{
-    hardware::{self, HZ, Serial},
+    hardware::{self, Serial},
     memory::Memory,
 };
 use core::{
@@ -14,6 +14,7 @@ use core::{
     fmt::Write,
     ptr,
     sync::atomic::{Ordering, fence},
+    time::Duration,
 };
 use realos::{
     frames::PAGE,
@@ -31,8 +32,8 @@ pub const MAX_CONTROLLERS: usize = 5;
 const ENTRIES: u16 = 16;
 // Bounce buffer pages, the most moved by one command.
 const BOUNCE: usize = 16;
-const COMMAND_TICKS: u64 = 5 * HZ;
-const SHUTDOWN_TICKS: u64 = 5 * HZ;
+const COMMAND_TIMEOUT: Duration = Duration::from_secs(5);
+const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 
 // PCI configuration mechanism #1 (PCI Local Bus 3.0, section 3.2.2.3.2).
 // Ring 0 on a PC. Only the foreground uses ports 0xcf8 and 0xcfc.
@@ -231,7 +232,7 @@ impl Controller {
         self.write32(offset + 4, (value >> 32) as u32);
     }
     fn ready(&self, enabled: bool) -> Result<(), &'static str> {
-        let limit = u64::from(self.caps.timeout_ms) * HZ / 1000 + 1;
+        let limit = Duration::from_millis(self.caps.timeout_ms.into());
         let mut fatal = false;
         let done = hardware::wait(limit, || {
             let status = self.read32(nvme::CSTS);
@@ -333,7 +334,7 @@ impl Controller {
         let status = unsafe { cq.virt.cast::<u32>().add(usize::from(queue.head()) * 4 + 3) };
         // SAFETY: a DMA field the controller writes. Volatile on each poll.
         let poll = || Completion::decode(unsafe { status.read_volatile() });
-        if !hardware::wait(COMMAND_TICKS, || queue.is_new(poll())) {
+        if !hardware::wait(COMMAND_TIMEOUT, || queue.is_new(poll())) {
             self.stopped = Some("the disk stopped responding");
             return Err("the disk stopped responding");
         }
@@ -441,7 +442,7 @@ impl Controller {
             return;
         }
         self.write32(nvme::CC, nvme::shutdown(self.read32(nvme::CC)));
-        let done = hardware::wait(SHUTDOWN_TICKS, || {
+        let done = hardware::wait(SHUTDOWN_TIMEOUT, || {
             nvme::shutdown_done(self.read32(nvme::CSTS))
         });
         self.stopped = Some("the disk was stopped for power-off");

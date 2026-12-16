@@ -1,75 +1,13 @@
-//! Hardware reports and interactive checks. CPU flags describe the hardware exposed to this guest,
-//! not which extensions a kernel task may use. See docs/REFERENCES.md.
+//! Hardware reports and interactive checks. The processor report lives in
+//! processor.rs.
 use crate::{
     boot,
     console::{Console, Ink},
     hardware,
 };
-use core::{
-    arch::x86_64::{__cpuid, __cpuid_count},
-    fmt::Write,
-};
+use core::fmt::Write;
 use limine::memory_map::EntryType;
 use realos::{Key, Keyboard};
-
-fn text(bytes: &[u8]) -> &str {
-    core::str::from_utf8(bytes)
-        .unwrap_or("unknown")
-        .trim_matches([' ', '\0'])
-}
-
-pub fn cpu(c: &mut Console) {
-    let base = __cpuid(0);
-    let mut vendor = [0; 12];
-    for (chunk, word) in vendor
-        .as_chunks_mut::<4>()
-        .0
-        .iter_mut()
-        .zip([base.ebx, base.edx, base.ecx])
-    {
-        chunk.copy_from_slice(&word.to_le_bytes());
-    }
-    let _ = writeln!(c, "CPU vendor   {}", text(&vendor));
-    let extended = __cpuid(0x80000000).eax;
-    if extended >= 0x80000004 {
-        let mut brand = [0; 48];
-        for (i, chunk) in brand.as_chunks_mut::<16>().0.iter_mut().enumerate() {
-            let b = __cpuid(0x80000002 + i as u32);
-            for (dst, value) in chunk
-                .as_chunks_mut::<4>()
-                .0
-                .iter_mut()
-                .zip([b.eax, b.ebx, b.ecx, b.edx])
-            {
-                dst.copy_from_slice(&value.to_le_bytes());
-            }
-        }
-        let _ = writeln!(c, "Model        {}", text(&brand));
-    }
-    if base.eax >= 1 {
-        let f = __cpuid(1);
-        let extra = if base.eax >= 7 {
-            __cpuid_count(7, 0).ebx
-        } else {
-            0
-        };
-        let _ = write!(c, "CPUID flags ");
-        for (reg, bit, label) in [
-            (f.edx, 26, "SSE2"),
-            (f.ecx, 20, "SSE4.2"),
-            (f.ecx, 25, "AES"),
-            (f.ecx, 28, "AVX"),
-            (extra, 5, "AVX2"),
-            (extra, 16, "AVX512F"),
-            (extra, 8, "BMI2"),
-        ] {
-            if reg & (1 << bit) != 0 {
-                let _ = write!(c, " {label}");
-            }
-        }
-        let _ = writeln!(c);
-    }
-}
 
 fn kind(t: EntryType) -> &'static str {
     match t {

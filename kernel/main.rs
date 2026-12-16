@@ -5,6 +5,7 @@ extern crate alloc;
 
 mod apic;
 mod boot;
+mod clock;
 mod console;
 mod crash;
 mod descriptors;
@@ -17,6 +18,7 @@ mod memory;
 mod notepad;
 mod platform;
 mod power;
+mod processor;
 mod scene;
 mod storage;
 mod video;
@@ -41,6 +43,10 @@ pub extern "C" fn kmain() -> ! {
     // SAFETY: the foreground exclusively owns the mapping. A fatal error
     // may permanently take over the display, but can never resume this code.
     let video = unsafe { video::Video::new(boot::framebuffer()) };
+    boot::enter(boot::Stage::Processor);
+    let cpu = processor::identify();
+    processor::check(&cpu);
+    clock::start();
     boot::enter(boot::Stage::Memory);
     // SAFETY: one boot CPU, one allocator, no earlier allocations.
     let mut memory = unsafe { memory::Memory::initialize() };
@@ -61,15 +67,22 @@ pub extern "C" fn kmain() -> ! {
     // SAFETY: map_heap reserved this window for the heap alone, for the
     // whole boot. Nothing has allocated yet.
     unsafe { heap::install(start, len) }.expect("cannot start the kernel heap");
+    // The standalone keyboard diagnostic does not even probe the timers.
+    if boot::option("keyboard-check") {
+        let mut screen = Console::new(video, memory_mib);
+        diagnostics::keyboard_check(&mut screen, &machine);
+    }
+    boot::enter(boot::Stage::Clock);
+    let time = clock::calibrate(&cpu, &machine, &mut memory);
+    if time.choice.is_none() && !boot::option("probe") {
+        panic!("No usable TSC calibration. Try the USB hardware check.");
+    }
     boot::enter(boot::Stage::Console);
     #[cfg(feature = "fault-tests")]
     crash::test_early_panic();
     let mut screen = Console::new(video, memory_mib);
     if boot::option("probe") {
-        platform::report(&mut screen, &machine, &memory);
-    }
-    if boot::option("keyboard-check") {
-        diagnostics::keyboard_check(&mut screen, &machine);
+        platform::report(&mut screen, &machine, &memory, &cpu, &time);
     }
     screen.backdrop();
     screen.welcome();
@@ -98,6 +111,7 @@ pub extern "C" fn kmain() -> ! {
                         &mut storage,
                         &mut memory,
                         &machine,
+                        &time,
                         line.text(),
                     );
                 } else {
@@ -117,6 +131,7 @@ fn command(
     storage: &mut Storage,
     memory: &mut memory::Memory,
     machine: &platform::Discovery,
+    time: &clock::Calibration,
     line: &str,
 ) {
     let (cmd, args) = line.trim().split_once(' ').unwrap_or((line.trim(), ""));
@@ -136,7 +151,7 @@ fn command(
                 ("dmesg", "Boot log. Try acpi for interrupt routes"),
                 ("keytest", "Inspect keyboard events. Esc returns."),
                 ("date", "Date and time from the firmware clock"),
-                ("uptime", "Time since the kernel timer started"),
+                ("uptime", "Time since the processor check"),
                 ("echo", "Print a message"),
                 ("sky", "Show or cycle the landscape. sky off hides it."),
                 ("flight", "Steer through a star field. Esc returns."),
@@ -149,10 +164,11 @@ fn command(
             }
         }
         "uptime" => {
-            let total = hardware::ticks() / hardware::HZ;
+            let elapsed = clock::now().elapsed();
+            let (total, millis) = (elapsed.as_secs(), elapsed.subsec_millis());
             let _ = writeln!(
                 c,
-                "Uptime: {}h {:02}m {:02}s",
+                "Uptime: {}h {:02}m {:02}.{millis:03}s",
                 total / 3600,
                 total / 60 % 60,
                 total % 60
@@ -215,7 +231,7 @@ fn command(
             c.text(Ink::Prompt, "Keyboard     Scanning acknowledged\n");
             let _ = writeln!(c, "Active IRQs  {}", apic::name());
         }
-        "cpu" => diagnostics::cpu(c),
+        "cpu" => processor::report(c, time),
         "memory" => diagnostics::memory(c, memory),
         "protect" => memory.protection(c),
         "stress" => memory.stress(c, args),

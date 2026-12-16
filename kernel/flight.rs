@@ -1,10 +1,14 @@
 //! Fixed-point star flight. Repaint just the old and new star positions.
 use crate::{
-    hardware,
+    clock, hardware,
     scene::Random,
     video::{BG, MUTED, Video, mix},
 };
+use core::time::Duration;
 use realos::{Key, Keyboard};
+
+// 50 frames a second. The periodic timer interrupt wakes the loop.
+const FRAME: Duration = Duration::from_millis(20);
 
 #[derive(Clone, Copy, Default)]
 struct Star {
@@ -50,7 +54,7 @@ pub fn fly(v: &mut Video, kb: &mut Keyboard) {
         help,
         MUTED,
     );
-    let mut frame = hardware::ticks();
+    let mut frame = clock::after(FRAME);
     let mut first = true;
     loop {
         if let Some(key) = hardware::next().and_then(|b| kb.decode(b)) {
@@ -64,11 +68,16 @@ pub fn fly(v: &mut Video, kb: &mut Keyboard) {
                 _ => {}
             }
         }
-        let now = hardware::ticks();
-        if now - frame < 2 {
+        let now = clock::now();
+        if now < frame {
             continue;
         }
-        frame = now;
+        // Keep the cadence when a wakeup is slightly late. After a
+        // missed frame, skip the backlog instead of repainting in a burst.
+        frame = frame + FRAME;
+        if frame <= now {
+            frame = now + FRAME;
+        }
         for star in &stars {
             star.paint(v, BG);
         }

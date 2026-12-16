@@ -117,6 +117,9 @@ pub struct Platform {
     /// Likewise, unsupported power-off data never fails discovery.
     pub soft_off: core::result::Result<SoftOff, Unavailable>,
     pub clock: Clock,
+    /// The HPET's register block. A missing or unusable table never fails
+    /// discovery.
+    pub hpet: core::result::Result<u64, &'static str>,
     controllers: [IoApic; 8],
     used: usize,
 }
@@ -300,6 +303,23 @@ fn clock(fadt: &[u8]) -> Clock {
     }
 }
 
+/// IA-PC HPET specification 1.0a, section 3.2.4, Table 3: the register
+/// block's address is a Generic Address Structure at offset 40. The
+/// registers fill 1 KiB and must be 1 KiB aligned (section 2.3).
+fn hpet(table: &[u8]) -> Result<u64> {
+    if table.len() < 56 {
+        return Err("short HPET table");
+    }
+    if table[40] != 0 {
+        return Err("HPET outside memory space");
+    }
+    let address = le64(table, 44);
+    if address == 0 || !address.is_multiple_of(1024) {
+        return Err("invalid HPET address");
+    }
+    Ok(address)
+}
+
 fn root(t: &impl Tables, addr: u64) -> Result<(u64, bool)> {
     let r = read(t, addr, 20)?;
     if &r[..8] != b"RSD PTR " {
@@ -346,6 +366,7 @@ pub fn discover(t: &impl Tables, rsdp: u64) -> Result<Platform> {
     let mut reset = Err("FADT not present");
     let mut power = Err("FADT not present".into());
     let mut rtc = Clock::default();
+    let mut timer = None;
     for entry in root[36..].chunks_exact(width) {
         let at = if xsdt {
             le64(entry, 0)
@@ -371,6 +392,10 @@ pub fn discover(t: &impl Tables, rsdp: u64) -> Result<Platform> {
                 power = soft_off(t, fadt);
                 rtc = clock(fadt);
             }
+            // Linux also uses the first HPET table it finds.
+            b"HPET" if timer.is_none() => {
+                timer = Some(table(t, at).and_then(hpet));
+            }
             _ => {}
         }
     }
@@ -387,6 +412,7 @@ pub fn discover(t: &impl Tables, rsdp: u64) -> Result<Platform> {
         reset,
         soft_off: power,
         clock: rtc,
+        hpet: timer.unwrap_or(Err("no HPET table")),
         timer: Route::default(),
         keyboard: Route {
             gsi: 1,
@@ -536,6 +562,62 @@ mod tests {
         m[94..110].copy_from_slice(&[9, 16, 0, 0, 2, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0]);
         write_table(m, b"APIC", 110);
         image
+    }
+    /// Add a table at `at` to the fixture's root directory.
+    fn add_table(image: &mut Image, xsdt: bool, at: usize) {
+        let d = &mut image.0;
+        let width = if xsdt { 8 } else { 4 };
+        let len = u32::from_le_bytes(d[69..73].try_into().unwrap()) as usize;
+        let entry = &mut d[65 + len..65 + len + width];
+        entry.copy_from_slice(&(at as u64).to_le_bytes()[..width]);
+        let root = if xsdt { b"XSDT" } else { b"RSDT" };
+        write_table(&mut d[65..], root, len + width);
+    }
+    fn with_hpet(xsdt: bool, edit: impl FnOnce(&mut [u8])) -> Image {
+        let mut image = fixture(xsdt);
+        let h = &mut image.0[400..456];
+        h[40] = 0;
+        h[41] = 64;
+        h[44..52].copy_from_slice(&0xfed0_0000u64.to_le_bytes());
+        write_table(h, b"HPET", 56);
+        edit(h);
+        add_table(&mut image, xsdt, 400);
+        image
+    }
+    #[test]
+    fn hpet_address_is_optional_and_validated() {
+        for x in [false, true] {
+            assert_eq!(discover(&fixture(x), 1).unwrap().hpet, Err("no HPET table"));
+            let found = |edit: fn(&mut [u8])| discover(&with_hpet(x, edit), 1).unwrap().hpet;
+            assert_eq!(found(|_| {}), Ok(0xfed0_0000));
+            assert_eq!(
+                found(|h| {
+                    h[40] = 1;
+                    seal(&mut h[..56], 9)
+                }),
+                Err("HPET outside memory space")
+            );
+            assert_eq!(
+                found(|h| {
+                    h[44] = 0x10;
+                    seal(&mut h[..56], 9)
+                }),
+                Err("invalid HPET address")
+            );
+            assert_eq!(
+                found(|h| {
+                    h[44..52].fill(0);
+                    seal(&mut h[..56], 9)
+                }),
+                Err("invalid HPET address")
+            );
+            assert_eq!(
+                found(|h| write_table(h, b"HPET", 52)),
+                Err("short HPET table")
+            );
+            // A damaged HPET table leaves the rest of discovery intact.
+            assert_eq!(found(|h| h[50] ^= 1), Err("ACPI checksum mismatch"));
+        }
     }
     #[test]
     fn both_roots_and_overrides() {

@@ -46,7 +46,7 @@ may work, but supporting it is not a goal.
 
 | Scope | Target and fallback |
 | --- | --- |
-| Kernel boot | x86-64 UEFI, four-level paging, write protection and NX. The planned clock and interrupt path expects a TSC and local APIC. Name missing requirements in the earliest usable diagnostic. |
+| Kernel boot | x86-64 UEFI, four-level paging, write protection, NX and a TSC. The normal interrupt path targets a local APIC. Name missing requirements in the earliest usable diagnostic. |
 | Platform | Discover topology, timers and routing from ACPI. Prefer PCI Express ECAM when available. Keep the legacy PCI configuration path for machines that need it. |
 | Optional acceleration | Detect invariant TSC, TSC deadline, x2APIC, PCID, INVPCID, SMEP, SMAP, FSGSBASE, XSAVE and large pages independently. Check enabled state before use and test the fallback. |
 | Per-device support | Select drivers by class, IDs and capabilities. Keep documented quirks in the affected driver. Missing storage still permits a RAM session. Missing input still permits a hardware report. |
@@ -128,7 +128,7 @@ Separate the clock that reads time from the timer that wakes a CPU. Prefer
 a validated TSC converted to nanoseconds. Check its rate and cross-CPU
 agreement separately. If a source is unreliable, select a verified
 alternative or constrain scheduling to CPUs with a consistent clock.
-See the [calibration plan](ROADMAP.md#next-task).
+See the [boot clock and its limits](DESIGN.md#clock).
 
 Use the local APIC in TSC-deadline or one-shot mode. Sleep until the next
 event or deadline. Keep early boot and hardware polling bounded even if
@@ -339,7 +339,7 @@ and matching symbols as the workspace expands to include applications.
 | Today | Keep or change | When |
 | --- | --- | --- |
 | UEFI, Limine and one kernel ELF | Keep. Plan processor handoff and retain boot module data safely. | v0.3 and v0.5 |
-| PIT ticks and cycle-budget waits | Temporary. Replace with monotonic deadlines and local timers. | v0.3 |
+| TSC clock and periodic PIT wakeups | Keep monotonic deadlines. Replace periodic wakeups with local timers. Validate TSC agreement before CPU migration. | v0.3 |
 | Single-CPU descriptors, heap, frame allocation and crash path | Keep tested logic. Protect shared state and add per-CPU stacks and reporting. | Before simultaneous CPU access in v0.3 |
 | Kernel page tables and guards | Keep. Add shared mapping rules, invalidation and process address spaces. | v0.3 through v0.5 |
 | APIC routes, PIC fallback and keyboard queue | Keep diagnostics. Add safe wakeups and device-independent events. | v0.4 through v0.6 |

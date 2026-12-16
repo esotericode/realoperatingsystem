@@ -330,6 +330,59 @@ def protections(vm):
     return int(new[1])
 
 
+def uptime(vm):
+    """Bound the instant the command ran using the host's monotonic clock."""
+    offset = len(vm.log())
+    vm.type("uptime")
+    before = time.monotonic()
+    vm.key("ret")
+    vm.until("s\n", offset)
+    after = time.monotonic()
+    reply = vm.log()[offset:]
+    match = re.search(r"Uptime: (\d+)h (\d\d)m (\d\d)\.(\d{3})s\n", reply)
+    assert match, reply
+    h, m, sec, ms = map(int, match.groups())
+    assert m < 60 and sec < 60
+    return before, h * 3600 + m * 60 + sec + ms / 1000, after
+
+
+def elapsed(first, second):
+    # Either sample can fall anywhere between Enter and its response.
+    # Truncating each to milliseconds adds <1 ms to the delta error.
+    lo = second[0] - first[2] - .001
+    hi = second[2] - first[0] + .001
+    delta = second[1] - first[1]
+    assert 0 < delta and lo <= delta <= hi, (lo, delta, hi)
+    return delta
+
+
+def check_cpu(vm, reference):
+    offset = len(vm.log())
+    vm.command("cpu", "CPUID flags  SSE2")
+    vm.until(f"Sampling     {reference} midpoint", offset)
+    reply = vm.log()[offset:]
+    for token in ("Required     long mode, NX, TSC", "Switched on  NX, local APIC",
+                  "write protection", "Clock        TSC ", f"measured by {reference}",
+                  "ps per count"):
+        assert token in reply, reply
+    if os.environ.get("ACCEL", "tcg") == "tcg":
+        vm.until("TSC          not marked invariant", offset)
+
+
+def pit_clock():
+    vm = Machine(machine="q35,hpet=off", log=TARGET / "pit-clock.log")
+    try:
+        vm.until("ready\n", timeout=30)
+        check_cpu(vm, "PIT")
+        assert "HPET         no HPET table" in vm.log()
+        first = uptime(vm)
+        time.sleep(1.1)
+        delta = elapsed(first, uptime(vm))
+        print(f"PIT channel 2 calibration passed, guest advanced {delta:.3f} s", flush=True)
+    finally:
+        vm.close()
+
+
 def test(vm):
     vm.until("ready\n", timeout=30)
     welcome = vm.pixels("welcome")
@@ -355,19 +408,18 @@ def test(vm):
     vm.command("clear")
     clean = vm.pixels()
     assert bytes.fromhex("72edcf") in clean[0], "prompt did not reclaim top rows"
-    vm.command("uptime", "Uptime:")
+    first = uptime(vm)
     time.sleep(1.1)
-    vm.command("uptime", "Uptime:")
-    times = re.findall(r"Uptime: (\d+)h (\d+)m (\d+)s", vm.log())
-    assert len(times) == 2 and times[1] > times[0], times
+    elapsed(first, uptime(vm))
     vm.command("help", "Show these commands")
     assert vm.pixels("help") != clean
     print("Line editing, history, error recovery, help and timer passed", flush=True)
 
     vm.command("clear")
-    vm.command("dmesg", "[11] Interactive shell")
+    vm.command("dmesg", "[13] Interactive shell")
+    assert "[02] Processor check" in vm.log() and "[07] Clock calibration" in vm.log()
     vm.command("disk", "No data disk. Files stay in RAM.")
-    vm.command("cpu", "CPUID flags  SSE2")
+    check_cpu(vm, "HPET")
     vm.command("display", "Console cell")
     vm.pixels("hardware")
     vm.command("clear")
@@ -412,6 +464,7 @@ def test(vm):
     assert day == vm.pixels()[0]
     vm.command("flight", "flight started")
     frame = vm.pixels("flight")
+    assert vm.pixels() != frame, "flight needed input to advance"
     vm.key("right")
     vm.key("up")
     vm.key("spc")
@@ -531,20 +584,27 @@ def clock():
         vm.command("acpi", "Clock        CMOS RTC   century at 0x32\n")
         readings = []
         for _ in range(2):
+            date_start = time.monotonic()
             vm.command("date", "Firmware clock without a time zone.\n")
-            vm.command("uptime", "Uptime:")
-            elapsed = time.monotonic() - started
+            date_end = time.monotonic()
+            sample = uptime(vm)
+            wall = time.monotonic() - started
             log = vm.log()
             day, shown = re.findall(r"\n(\w{3}) (\d{4}-\d\d-\d\d  \d\d:\d\d:\d\d)\n", log)[-1]
             guest = datetime.strptime(shown, "%Y-%m-%d  %H:%M:%S")
-            assert base <= guest <= base + timedelta(seconds=elapsed + 1), (base, guest, elapsed)
+            assert base <= guest <= base + timedelta(seconds=wall + 1), (base, guest, wall)
             assert day == ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"][guest.weekday()], (day, guest)
-            h, m, sec = map(int, re.findall(r"Uptime: (\d+)h (\d+)m (\d+)s", log)[-1])
-            readings.append((guest, h * 3600 + m * 60 + sec))
-            time.sleep(2.5)
-        clock_step = (readings[1][0] - readings[0][0]).total_seconds()
-        uptime_step = readings[1][1] - readings[0][1]
-        assert 2 <= clock_step <= 5 and abs(clock_step - uptime_step) <= 1, readings
+            readings.append((guest, sample, date_start, date_end))
+            if len(readings) == 1:
+                time.sleep(2.5)
+        first, second = readings
+        uptime_step = elapsed(first[1], second[1])
+        clock_step = (second[0] - first[0]).total_seconds()
+        # RTC precision is one second. Include the observed separation
+        # between each date read and the corresponding uptime sample.
+        min_gap = second[1][0] - second[3] - (first[1][2] - first[2])
+        max_gap = second[1][2] - second[2] - (first[1][0] - first[3])
+        assert min_gap - 1.001 <= uptime_step - clock_step <= max_gap + 1.001, readings
         # Freeze updates on this disposable guest's RTC. A plausible,
         # identical pair of samples is insufficient while SET is high.
         def monitor(line):
@@ -975,6 +1035,7 @@ if __name__ == "__main__":
     finally:
         machine.close()
     clock()
+    pit_clock()
     restart()
     for model in ("q35", "pc"):
         for legacy in (False, True):

@@ -19,6 +19,10 @@ pub struct Memory {
     // Frames given to devices for DMA, and pages used in the device window.
     dma: usize,
     devices: u64,
+    // Other CPUs whose stacks are mapped, numbered 1 up to this, and the
+    // frames behind those stacks.
+    cpus: usize,
+    stack_frames: usize,
 }
 
 impl Memory {
@@ -57,6 +61,8 @@ impl Memory {
             heap: None,
             dma: 0,
             devices: 0,
+            cpus: 0,
+            stack_frames: 0,
         }
     }
     pub fn status(&self, c: &mut Console) {
@@ -77,6 +83,13 @@ impl Memory {
                 "Kernel heap    {} KiB used / {} MiB reserved",
                 used.div_ceil(1024),
                 len >> 20
+            );
+        }
+        if self.cpus > 0 {
+            let _ = writeln!(
+                c,
+                "CPU stacks     {} CPUs, {} frames",
+                self.cpus, self.stack_frames
             );
         }
         if self.dma > 0 {

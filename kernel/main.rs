@@ -7,6 +7,7 @@ mod apic;
 mod boot;
 mod clock;
 mod console;
+mod cpus;
 mod crash;
 mod descriptors;
 mod diagnostics;
@@ -73,6 +74,11 @@ pub extern "C" fn kmain() -> ! {
         let mut screen = Console::new(video, memory_mib);
         diagnostics::keyboard_check(&mut screen, &machine);
     }
+    // The hardware report and the PIC diagnostic path leave the other
+    // CPUs parked by Limine. Elsewhere they halt in RealOS until started.
+    if !boot::option("probe") && !boot::option("irq=pic") {
+        cpus::release(&mut memory);
+    }
     boot::enter(boot::Stage::Clock);
     let time = clock::calibrate(&cpu, &machine, &mut memory);
     if time.choice.is_none() && !boot::option("probe") {
@@ -90,6 +96,7 @@ pub extern "C" fn kmain() -> ! {
     let mut keyboard = Keyboard::default();
     let mut editor = Editor::default();
     hardware::init(&machine, &mut memory);
+    cpus::bring_up();
     boot::enter(boot::Stage::Storage);
     let mut storage = Storage::start(&mut memory);
     storage.banner(&mut screen);
@@ -143,7 +150,7 @@ fn command(
                 ("ls", "List a directory. Use cat PATH or rm PATH"),
                 ("mkdir DIR", "Make a directory. Use cd DIR and pwd"),
                 ("disk", "Drives and partitions. format prepares a data disk"),
-                ("about", "Overview. Try cpu, memory and display"),
+                ("about", "Overview. Try cpu, cpus, memory and display"),
                 ("memmap", "Inspect ranges. Try stress to test RAM"),
                 ("protect", "Check page permissions and stack guards"),
                 ("dmesg", "Boot log. Try acpi for interrupt routes"),
@@ -233,6 +240,11 @@ fn command(
             let _ = writeln!(c, "Timer IRQs   {local} local APIC, {pit} PIT");
         }
         "cpu" => processor::report(c, time),
+        "cpus" => match args {
+            "" => cpus::report(c, machine),
+            "test" => cpus::test(c),
+            _ => c.text(Ink::Error, "Try cpus or cpus test.\n"),
+        },
         "memory" => diagnostics::memory(c, memory),
         "protect" => memory.protection(c),
         "stress" => memory.stress(c, args),

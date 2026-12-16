@@ -1,21 +1,23 @@
 # RealOS roadmap
 
-**Next task — [Bring up processors](#next-task).**
+**Next task — [Threads](#next-task).**
 The first major demonstration is three independent
 programs sharing the machine. We should be able to type in the editor,
 see stars move and stop a calculation without losing the draft.
 
 ## Where RealOS stands
 
-**v0.3 steps 1 to 3 work in QEMU.** The [boot clock](DESIGN.md#clock)
+**v0.3 works in QEMU.** The [boot clock](DESIGN.md#clock)
 supplies elapsed time for `uptime`, animation and driver deadlines. `cpu`
 explains the selected rate. The local APIC timer [wakes the CPU](DESIGN.md#waiting)
 only for a deadline, so an idle prompt arms no timer. `acpi` names the
 timer and counts its interrupts. Shared kernel state has an [owner or a
-lock](DESIGN.md#sharing), and one CPU reports a crash while any others stop.
+lock](DESIGN.md#sharing). Every CPU Limine starts [comes online](DESIGN.md#processors),
+halts until another CPU sends it work and stops by NMI when one reports
+a crash. `cpus` shows each CPU's state.
 
 RealOS boots through UEFI and Limine. The shell,
-editor and drivers run on a single CPU in the kernel. QEMU can save a
+editor and drivers run on the boot CPU in the kernel. QEMU can save a
 note to its data disk, shut down and read it after a cold boot. Later
 work added read-only GPT listing in QEMU. The Dell has booted from USB,
 restarted and powered off. Its files still live in RAM for one boot.
@@ -55,34 +57,30 @@ start as soon as the relevant driver interfaces exist.
 
 ## Next task
 
-**Step 4. Bring up processors.** Only the boot CPU runs today. Start the
-others, give each its own state and make each complete identifiable work.
-Keep the one-CPU path and the early USB report independent of this.
+**Step 5. Threads.** Every CPU runs kernel code, but each other CPU
+only takes one short job at a time from the boot CPU. Give the kernel
+threads that can be preempted, block, resume and move between CPUs.
 
-- Start with the [processor startup plan](ARCHITECTURE.md#processor-startup),
-  Limine's multiprocessor request in [boot](../kernel/boot.rs) and the
-  read-only loader mappings in [paging](../kernel/memory/paging.rs). Write
-  each CPU's entry pointer through a narrow writable mapping. Publish the
-  CPU's prepared state before releasing it, and reserve memory that parked
-  CPUs still use.
-- Give each CPU its own GDT, TSS, kernel stack and interrupt stacks with
-  guards. The boot CPU allocates them before release, as the [sharing
-  table](DESIGN.md#sharing) requires. Add a per-CPU block that holds the
-  CPU's number. Count online CPUs in [processor::online](../kernel/processor.rs)
-  and record each lock's holder in [src/lock.rs](../src/lock.rs).
-- Enable each CPU's local APIC and timer. Let an idle CPU halt on a
-  [doorbell](../src/wait.rs) and wake it with an IPI. Deliver crash stop
-  requests by NMI, so that [the reporter](DESIGN.md#crash-reports) hears
-  from every CPU or reports the ones that did not stop.
-- Distinguish detected, online and idle CPUs in a report. Keep the
-  hardware report and the PIC diagnostic path on one CPU.
+- Start from the [concurrency rules](ARCHITECTURE.md#concurrency) and the
+  [processors](DESIGN.md#processors) notes. Each thread needs a guarded
+  stack, saved registers and a state. Decide who owns a thread, who can
+  stop it and what it releases when it exits or is stopped.
+- Switch threads on one CPU first, so extra cores cannot hide
+  starvation. Preempt a busy thread with the local timer. A thread
+  holding a lock must not be preempted, as the [lock notes](DESIGN.md#locks)
+  require. Turn the [wait loop](DESIGN.md#waiting) into blocking: arm a
+  per-CPU timer queue and hand the CPU to the scheduler.
+- Replace the job [mailbox](../src/mailbox.rs) with a run queue on each
+  CPU, woken by the same doorbell and IPI. Decide what a [clock
+  disagreement](DESIGN.md#clock-agreement) means before a thread moves.
+- Try `spin`, `threads` and `stop` from the shell.
 
-**Evidence.** Boot QEMU with one, two and eight CPUs. Each online CPU
-completes work tagged with its number. An idle CPU wakes on an IPI. A
-clock reading on one CPU never precedes a reading already observed on
-another. A crash on one CPU stops the others, and a CPU that ignores the
-request is reported. Repeat the [host lock tests](DESIGN.md#evidence-2)
-on real CPUs where they apply. Run the [full suites](../AGENTS.md#verify-the-change).
+**Evidence.** The shell keeps responding while busy threads run on one
+CPU, then on several. Every runnable thread makes progress. A stopped
+thread releases its stack and anything it held. A thread with an active
+deadline moves to another CPU and still wakes on time. Repeat the
+typing check from the [single-CPU clock](#single-cpu-clock) while
+threads are busy. Run the [full suites](../AGENTS.md#verify-the-change).
 
 ## v0.3.0 Time and multiple cores
 
@@ -92,13 +90,8 @@ on real CPUs where they apply. Run the [full suites](../AGENTS.md#verify-the-cha
    wake timer during the [next hardware session](#pending-hardware-session).
 3. **Make sharing safe.** [Done in QEMU](#safe-sharing). Step 4 runs
    the same rules on several CPUs.
-4. **Bring up processors.** Validate the [Limine handoff](ARCHITECTURE.md#processor-startup)
-   against the page-table switch. Establish per-CPU state, interrupt
-   stacks, timers and a bounded panic stop protocol. Distinguish detected,
-   online and idle CPUs. Test an inter-processor wakeup and verify that a
-   clock read on another CPU cannot move time backwards. Run QEMU with one
-   and several CPUs. Make each online CPU complete identifiable work.
-   Keep the hardware report independent of secondary CPU startup.
+4. **Bring up processors.** [Done in QEMU](#processors). Check the
+   Dell's CPUs during the [next hardware session](#pending-hardware-session).
 
 ## v0.4.0 Scheduling and events
 
@@ -274,27 +267,34 @@ The following approach is provisional.
 
 ## Pending hardware session
 
-Use `v0.2.1-b0040`, displayed kernel ID `2aa4cbbbaee45618`. The latest
+Use `v0.2.1-b0048`, displayed kernel ID `2a7f9d1034a18f9d`. It includes
+b0040's clock and wake timer and adds processor startup. The latest
 confirmed Dell test remains b0023. Physical NVMe access remains deferred.
 Files on the Dell still last for one boot.
 
 1. Photograph the default **hardware check**, including the build ID,
-   `Monotonic` and `Power off` lines. The report stops by design.
+   `Monotonic` and `Power off` lines. The report stops by design and
+   still runs on one core.
 2. Restart, select **RealOS shell** and run `cpu`. Capture the clock,
    TSC rate, sampling and fallback lines. Run `uptime` twice several
    seconds apart.
-3. Run `acpi` and capture the `Wake timer` and `Timer IRQs` lines. The
-   Dell's processor should offer the TSC deadline. Wait about ten seconds
-   without typing and run `acpi` again. The local APIC count should not
-   change. Try `flight` without typing, then press Esc and type a command
-   to check that the prompt responds.
-4. Optionally restart into **RealOS shell (legacy PIC)** and try `flight`
-   there. Its `Wake timer` line should say the PIT ticks every 10 ms.
-5. Optional checks from v0.2.0 are still useful. Run `edit test.txt`,
+3. Run `cpus` and photograph it. Every core should be online and all
+   but CPU 0 idle. Run `cpus test` and photograph its four lines.
+4. Run `acpi` and capture the `Active IRQs`, `Wake timer` and
+   `Timer IRQs` lines. The Dell's processor should offer the TSC
+   deadline. Wait about ten seconds without typing and run `acpi` again.
+   The local APIC count should not change. Try `flight` without typing,
+   then press Esc and type a command to check that the prompt responds.
+5. Optionally restart into **RealOS shell (legacy PIC)** and try `flight`
+   there. Its `Wake timer` line should say the PIT ticks every 10 ms, and
+   `cpus` should say the other cores stay parked.
+6. Optional checks from v0.2.0 are still useful. Run `edit test.txt`,
    type a line and press Esc twice. Check for `Discarded. test.txt was
    not created.` When done, try `shutdown` and confirm with Y.
 
-Record actual results with the build ID in the [hardware record](DESIGN.md#hardware-record).
+If the shell stops with a report, photograph it and try steps 2 and 4
+with `v0.2.1-b0040`, which starts no other cores. Record actual results
+with the build ID in the [hardware record](DESIGN.md#hardware-record).
 
 ## Completed
 
@@ -330,6 +330,31 @@ Done in QEMU after v0.2.0. The NVMe driver has a
 submission, and `disk` lists GPT partitions at 512 and 4,096 bytes per
 sector. `make smoke` checks four drives byte for byte. The
 [first physical read](#v070-storage) brings the same listing to the Dell's SSD.
+
+### Processors
+
+`v0.2.1-b0048` releases every CPU Limine starts and brings it online. See
+[processors](DESIGN.md#processors). Each CPU has its own block, GDT, TSS
+and guarded stacks. It halts until the boot CPU posts a job and wakes it
+with an IPI. Locks record their holder. The crash reporter stops other
+CPUs with NMIs, waits a bounded time and names any that did not stop.
+CPUs check that they agree on the TSC. `cpus` reports enabled, started,
+online and idle CPUs, and `cpus test` runs the sharing checks on them.
+The hardware report and the PIC shell still use one CPU.
+
+The first attempt released CPUs after calibration. Under KVM with eight
+virtual CPUs, Limine's spinning CPUs disturbed the HPET and PIT trials
+and calibration failed. Releasing them before calibration fixed it, up
+to 14 CPUs. The hardware report still leaves them parked, so under KVM
+its calibration can still fail and say so. Limine now also enables x2APIC where the processor supports
+it, so QEMU runs x2APIC and one smoke guest keeps xAPIC.
+
+Build b0048 passed 153 regular host tests, formatting, Clippy, smoke,
+21 crash cases and all USB entries. Smoke brought two, eight and four
+xAPIC CPUs online under TCG and eight under KVM. Each did tagged work
+after an IPI woke it, and `cpus test` passed. The crash cases stopped
+three CPUs after a panic on the boot CPU, on another CPU, after a real
+NMI and before calibration. They reported a CPU that ignored its NMI.
 
 ### Safe sharing
 

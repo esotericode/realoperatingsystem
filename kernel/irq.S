@@ -1,10 +1,16 @@
 // Start on kernel-owned memory while Limine's mappings are still live.
 // The new address space preserves this stack at the same virtual address.
+// GS holds the boot CPU's block (kernel/cpus.rs) before any Rust runs.
 .global _start
 _start:
     cli
     cld
     lea rsp, [rip + kernel_top]
+    lea rax, [rip + BOOT_CPU]
+    mov rdx, rax
+    shr rdx, 32
+    mov ecx, 0xc0000101
+    wrmsr
     xor ebp, ebp
     call kmain
     ud2
@@ -45,6 +51,7 @@ _start:
 irq irq0 timer_interrupt
 irq irq1 keyboard_interrupt
 irq local_timer local_timer_interrupt
+irq wake wake_interrupt
 
 // Intel SDM vol. 3, Interrupt and Exception Handling. Supply a zero
 // placeholder when the CPU did not push an error code. All stubs are

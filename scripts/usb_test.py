@@ -65,7 +65,8 @@ def shell(vm, legacy):
     if legacy:
         assert "[irq] fallback: PIC selected at boot" in vm.log()
     else:
-        assert "CPUs enabled 8    Running 1" in vm.log()
+        assert "CPUs enabled 8    Running 8" in vm.log()
+        assert "[smp] 8 of 8 started CPUs online, 7 idle" in vm.log(), vm.log()
     vm.command("stress 256", "MiB reserved")
     assert "Verified and released 256 frames" in vm.log()
     free, managed, heap = frame_use(vm.log())

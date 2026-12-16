@@ -1,6 +1,8 @@
 //! Four-level x86-64 kernel mappings. Intel SDM vol. 3, chapter 4.
 //! No user mappings, no replacement of a present leaf, no RWX permission.
 //! Page tables live for the entire boot, even on partial setup failure.
+//! Removing a mapping clears its 4 KiB leaves. The caller invalidates
+//! every TLB that may hold them.
 use crate::frames::PAGE;
 pub const LARGE: u64 = PAGE * 512;
 const PRESENT: u64 = 1;
@@ -52,6 +54,20 @@ pub struct Root {
 
 fn index(va: u64, shift: u32) -> usize {
     ((va >> shift) & 511) as usize
+}
+
+// The last-level table and index of a present 4 KiB leaf.
+fn leaf(store: &impl Store, root: u64, va: u64) -> Option<(u64, usize)> {
+    let mut table = root;
+    for shift in [39, 30, 21] {
+        let entry = store.read(table, index(va, shift));
+        if entry & (PRESENT | HUGE) != PRESENT {
+            return None;
+        }
+        table = entry & ADDRESS;
+    }
+    let i = index(va, 12);
+    (store.read(table, i) & PRESENT != 0).then_some((table, i))
 }
 
 impl Root {
@@ -131,6 +147,48 @@ impl Root {
             va += size;
         }
         Ok(())
+    }
+
+    /// Remove a page-aligned range of 4 KiB mappings, all present, or
+    /// change nothing. Large pages are never split. Tables stay in place.
+    pub fn unmap(&mut self, store: &mut impl Store, va: u64, len: u64) -> Result<()> {
+        if va < HIGH
+            || len == 0
+            || !(va | len).is_multiple_of(PAGE)
+            || va.checked_add(len).is_none()
+        {
+            return Err("invalid page range");
+        }
+        let pages = (va..va + len).step_by(PAGE as usize);
+        if pages
+            .clone()
+            .any(|page| leaf(store, self.address, page).is_none())
+        {
+            return Err("range not mapped with 4 KiB pages");
+        }
+        for page in pages {
+            let (table, i) =
+                leaf(store, self.address, page).ok_or("range changed while unmapping")?;
+            store.write(table, i, 0);
+        }
+        Ok(())
+    }
+
+    /// The physical address `va` maps to, if any.
+    pub fn translate(&self, store: &impl Store, va: u64) -> Option<u64> {
+        let mut table = self.address;
+        for shift in [39, 30, 21, 12] {
+            let entry = store.read(table, index(va, shift));
+            if entry & PRESENT == 0 {
+                return None;
+            }
+            if shift == 12 || (shift == 21 && entry & HUGE != 0) {
+                let mask = (1u64 << shift) - 1;
+                return Some((entry & ADDRESS & !mask) | (va & mask));
+            }
+            table = entry & ADDRESS;
+        }
+        None
     }
 
     /// Compare physical address and permissions, tolerating hardware-set
@@ -258,5 +316,45 @@ mod tests {
                 .is_err()
         );
         assert!(t.matches(&s, HIGH, Some((0, Kind::ReadOnly))));
+    }
+    #[test]
+    fn unmap_clears_whole_ranges_of_small_pages_only() {
+        let mut s = Ram::default();
+        let mut t = Root::new(&mut s, 42).unwrap();
+        let base = HIGH + (1 << 30);
+        t.map(&mut s, base, 0x5000, 3 * PAGE, Kind::Data).unwrap();
+        t.map(&mut s, base + LARGE, LARGE, LARGE, Kind::Data)
+            .unwrap();
+        let tables = t.pages();
+        // Nothing changes when part of the range is absent or large.
+        for (va, len) in [
+            (base, 4 * PAGE),
+            (base - PAGE, 2 * PAGE),
+            (base + LARGE, PAGE),
+            (base + 1, PAGE),
+            (base, 0),
+            (0, PAGE),
+        ] {
+            assert!(t.unmap(&mut s, va, len).is_err());
+        }
+        assert!(t.matches(&s, base, Some((0x5000, Kind::Data))));
+        assert!(t.matches(&s, base + LARGE, Some((LARGE, Kind::Data))));
+        t.unmap(&mut s, base + PAGE, PAGE).unwrap();
+        assert!(t.matches(&s, base, Some((0x5000, Kind::Data))));
+        assert!(t.matches(&s, base + PAGE, None));
+        assert!(t.matches(&s, base + 2 * PAGE, Some((0x7000, Kind::Data))));
+        assert!(t.unmap(&mut s, base + PAGE, PAGE).is_err());
+        // The hole can be mapped again, read-only this time.
+        t.map(&mut s, base + PAGE, 0x9000, PAGE, Kind::ReadOnly)
+            .unwrap();
+        assert!(t.matches(&s, base + PAGE, Some((0x9000, Kind::ReadOnly))));
+        assert_eq!(t.pages(), tables, "tables are kept, not replaced");
+        assert_eq!(t.translate(&s, base + 2 * PAGE + 9), Some(0x7009));
+        assert_eq!(
+            t.translate(&s, base + LARGE + 0x12345),
+            Some(LARGE + 0x12345)
+        );
+        assert_eq!(t.translate(&s, base - PAGE), None);
+        assert_eq!(t.translate(&s, 0), None);
     }
 }

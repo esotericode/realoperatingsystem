@@ -96,6 +96,11 @@ impl Doorbell {
         self.0.store(NOBODY, Relaxed);
     }
 
+    /// Whether a CPU has announced that it may halt, for reports.
+    pub fn listening(&self) -> bool {
+        self.0.load(Relaxed) != NOBODY
+    }
+
     /// Call after publishing an event. Returns the CPU to interrupt, if
     /// one may be halted.
     pub fn ring(&self) -> Option<u32> {

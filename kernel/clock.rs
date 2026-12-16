@@ -32,8 +32,8 @@ static LATEST: Monotonic = Monotonic::new();
 
 /// Bracket calibration I/O with serializing instructions. CPUID works
 /// without assuming firmware made LFENCE dispatch serializing on AMD.
-/// Only the boot calibration pays the cost of these instructions.
-fn tsc() -> u64 {
+/// Only calibration and the clock agreement check pay for them.
+pub fn tsc() -> u64 {
     let cycles: u64;
     // SAFETY: TSC checked at entry. Preserve LLVM's reserved RBX and
     // declare all other CPUID clobbers. Both the stack and flags may be

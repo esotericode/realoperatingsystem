@@ -5,10 +5,12 @@ use limine::{
     firmware_type::FirmwareType,
     framebuffer::Framebuffer,
     memory_map::{Entry, EntryType},
+    mp::RequestFlags,
     request::{
-        FirmwareTypeRequest, FramebufferRequest, HhdmRequest, MemoryMapRequest, RequestsEndMarker,
-        RequestsStartMarker, RsdpRequest,
+        FirmwareTypeRequest, FramebufferRequest, HhdmRequest, MemoryMapRequest, MpRequest,
+        RequestsEndMarker, RequestsStartMarker, RsdpRequest,
     },
+    response::MpResponse,
 };
 
 #[used]
@@ -40,6 +42,13 @@ static RSDP: RsdpRequest = RsdpRequest::new();
 #[unsafe(link_section = ".requests")]
 static CMD: limine::request::ExecutableCmdlineRequest =
     limine::request::ExecutableCmdlineRequest::new();
+// Limine starts every other CPU and parks it until RealOS releases it.
+// Ask for x2APIC where Limine allows it. Without this flag Limine must
+// switch firmware's x2APIC back to xAPIC, and it refuses to boot where
+// x2APIC is locked on. RealOS drives both modes.
+#[used]
+#[unsafe(link_section = ".requests")]
+static MP: MpRequest = MpRequest::new().with_flags(RequestFlags::X2APIC);
 #[used]
 #[unsafe(link_section = ".requests_end")]
 static END: RequestsEndMarker = RequestsEndMarker::new();
@@ -82,6 +91,11 @@ pub fn usable_bytes() -> u64 {
         .sum()
 }
 
+/// The CPUs Limine started and parked, including the boot CPU.
+pub fn processors() -> Option<&'static MpResponse> {
+    MP.get_response()
+}
+
 pub fn firmware() -> &'static str {
     match FIRMWARE.get_response().map(|r| r.firmware_type()) {
         Some(FirmwareType::UEFI_64) => "64-bit UEFI",
@@ -106,15 +120,17 @@ pub enum Stage {
     Platform,
     Paging,
     Heap,
+    Release,
     Clock,
     Console,
     Interrupts,
     Keyboard,
     Timer,
+    Processors,
     Storage,
     Shell,
 }
-const STAGES: [&str; 14] = [
+const STAGES: [&str; 16] = [
     "Kernel entry",
     "Framebuffer setup",
     "Processor check",
@@ -122,11 +138,13 @@ const STAGES: [&str; 14] = [
     "ACPI discovery",
     "Kernel page tables",
     "Kernel heap",
+    "Processor release",
     "Clock calibration",
     "Console setup",
     "Interrupt routing",
     "i8042 keyboard setup",
     "Timer setup",
+    "Processor startup",
     "Data disk",
     "Interactive shell",
 ];

@@ -1,10 +1,13 @@
 //! Terminal error path. No console, heap, locks, input or scheduler required.
-//! The first CPU to fail reports. Any other stops without touching the
-//! shared reporter stack, the display or the serial port.
+//! The first CPU to fail reports. It sends every other CPU running kernel
+//! code an NMI and waits a bounded time for each to stop. Any other CPU
+//! stops without touching the shared reporter stack, the display or the
+//! serial port.
 use crate::{
-    boot, descriptors,
+    apic, boot,
+    cpus::{self, Cpu},
+    descriptors,
     hardware::{self, RawSerial},
-    processor,
     video::{BG, GOLD, MUTED, Video, WHITE},
 };
 use core::{
@@ -28,11 +31,29 @@ extern "C" fn elect_reporter() -> bool {
     STOP.elect()
 }
 
-/// A CPU that lost the election runs nothing more.
+/// Join the stop protocol, before running kernel code that a reporter
+/// may need to stop. False if a report has begun: then stop at once.
+pub fn join(cpu: &Cpu) -> bool {
+    cpu.stop.join(&STOP)
+}
+
+/// A CPU that lost the election, or received the reporter's NMI, runs
+/// nothing more.
+pub fn stop_this_cpu() -> ! {
+    let cpu = cpus::this();
+    // A disposable VM checks that the reporter names a CPU that never
+    // stops. This one ignores the request, as if stuck in an NMI handler.
+    #[cfg(feature = "fault-tests")]
+    if boot::arguments() == "deaf" && cpu.number() + 1 == cpus::all().len() as u32 {
+        hardware::halt()
+    }
+    cpu.stop.stop();
+    hardware::halt()
+}
+
 #[unsafe(no_mangle)]
 extern "C" fn stop_cpu() -> ! {
-    STOP.acknowledge();
-    hardware::halt()
+    stop_this_cpu()
 }
 
 /// Exact stack constructed by irq.S in 64-bit mode. The CPU pushes RSP
@@ -100,12 +121,30 @@ impl Report {
     fn begin() -> Self {
         // SAFETY: fatal path only. Never return to the interrupted code.
         unsafe { asm!("cli", options(nostack)) };
-        // Other CPUs learn of the request in step 4 of roadmap v0.3. Until
-        // then none run. Without a clock, none could have started.
+        let me = cpus::this();
+        let others = || cpus::all().iter().filter(move |c| !core::ptr::eq(**c, me));
+        let running = others().filter(|c| c.stop.online()).count();
         let limit = crate::clock::uptime().map(|t| t + STOP_WAIT);
-        let missing = STOP.wait(
-            processor::online().saturating_sub(1),
-            || matches!((crate::clock::uptime(), limit), (Some(t), Some(l)) if t < l),
+        // Other CPUs are released before calibration. Until then, bound
+        // the wait in raw TSC counts: 2^30 last about a third of a second
+        // at 3 GHz and a second at 1 GHz. The wait only starts once a CPU
+        // is running, so after the processor check found a TSC.
+        let mut start = None;
+        let waiting = || match limit {
+            Some(limit) => crate::clock::uptime().is_some_and(|t| t < limit),
+            None => {
+                // SAFETY: as above, a TSC exists by now.
+                let now = unsafe { core::arch::x86_64::_rdtsc() };
+                now.wrapping_sub(*start.get_or_insert(now)) < 1 << 30
+            }
+        };
+        let missing = STOP.stop_others(
+            others(),
+            |c| &c.stop,
+            |c| {
+                apic::nmi(c.apic());
+            },
+            waiting,
         );
         let _ = writeln!(RawSerial, "REALOS HALTED");
         let video = if boot::has_video() {
@@ -127,13 +166,23 @@ impl Report {
             bold: false,
         };
         r.line(2, RED, true, format_args!("RealOS    /    KERNEL HALTED"));
-        if missing > 0 {
-            r.line(
+        let (n, total) = (me.number(), running + 1);
+        match (running, missing) {
+            (0, _) => r.line(17, MUTED, false, format_args!("CPU       {n} of {total}")),
+            (_, 0) => r.line(
+                17,
+                MUTED,
+                false,
+                format_args!("CPU       {n} of {total}    /    other CPUs stopped: {running}"),
+            ),
+            _ => r.line(
                 17,
                 GOLD,
                 false,
-                format_args!("{missing} other CPUs did not stop."),
-            );
+                format_args!(
+                    "CPU       {n} of {total}    /    other CPUs that did not stop: {missing}"
+                ),
+            ),
         }
         r
     }
@@ -229,8 +278,8 @@ extern "C" fn fatal_exception(f: &Frame) -> ! {
         } else {
             "read"
         };
-        let stacks = descriptors::stacks();
-        let cause = if (stacks[0].bottom - 4096..stacks[0].bottom).contains(&f.cr2) {
+        let kernel = cpus::this().stacks()[0];
+        let cause = if (kernel.bottom - 4096..kernel.bottom).contains(&f.cr2) {
             "Kernel stack guard hit"
         } else if f.error & 8 != 0 {
             "Invalid page table entry"
@@ -303,7 +352,9 @@ extern "C" fn fatal_exception(f: &Frame) -> ! {
     // Identify the storage of the actual hardware frame independently of
     // the vector. The reporter itself runs on another stack in irq.S.
     let at = core::ptr::from_ref(f) as u64;
-    for (i, stack) in descriptors::stacks().iter().enumerate() {
+    let reporter = descriptors::stacks()[5];
+    let own = cpus::this().stacks();
+    for (i, stack) in own.iter().chain([&reporter]).enumerate() {
         if at >= stack.bottom && at + size_of::<Frame>() as u64 <= stack.top {
             if (1..=4).contains(&i) {
                 r.line(
@@ -378,7 +429,9 @@ pub fn test_early_panic() {
 #[cfg(feature = "fault-tests")]
 pub fn exercise() {
     match boot::arguments().as_bytes() {
-        b"panic" => panic!("Diagnostic test panic"),
+        b"panic" | b"deaf" => panic!("Diagnostic test panic"),
+        // Another CPU fails while this one waits for a key.
+        b"cpu-panic" => crate::cpus::fail_elsewhere(),
         // The report then faults. The fault must lose the election.
         b"second" => panic!("First of two failures"),
         // SAFETY: terminal CPU exception tests, only in disposable guests.

@@ -107,15 +107,16 @@ other threads send it work.
 
 ### Processor startup
 
-Limine's multiprocessor request is the proposed first path. Its parked CPUs
-need an explicit handoff. Today [paging](../kernel/memory/paging.rs) maps
-bootloader-reclaimable memory read-only. The [protocol](REFERENCES.md#processor-startup-and-timekeeping)
-requires writing each processor's entry pointer. Plan a narrowly writable
-handoff while keeping the rest of the loader data protected. Publish the
-prepared state before releasing a CPU. Switch to kernel stacks and page
-tables, acknowledge readiness and retire temporary access only after all
-users are accounted for. Reserve any memory still needed by parked CPUs.
-Keep the one-CPU path and the early USB report working independently.
+Limine's multiprocessor request starts the other CPUs and parks them.
+[Paging](../kernel/memory/paging.rs) maps bootloader-reclaimable memory
+read-only, and the [protocol](REFERENCES.md#processor-startup-and-timekeeping)
+requires writing each processor's entry pointer. The kernel writes it
+through a temporary writable mapping and removes that mapping before any
+other CPU loads the kernel's page tables. Each CPU's state is prepared
+and published before release. Parked CPUs still use loader memory, which
+stays reserved. The one-CPU path and the early USB report never release
+the CPUs. See [processors](DESIGN.md#processors) for the steps and the
+evidence.
 
 ## Time
 
@@ -340,9 +341,12 @@ and matching symbols as the workspace expands to include applications.
 | --- | --- | --- |
 | UEFI, Limine and one kernel ELF | Keep. Plan processor handoff and retain boot module data safely. | v0.3 and v0.5 |
 | TSC clock and local APIC deadline wakeups | Keep. Give each CPU its own timer and validate TSC agreement before CPU migration. The periodic PIT remains only on the PIC diagnostic path. | v0.3 |
-| Single-CPU wait that masks interrupts and halts | Keep its rule: register the wakeup under the lock, then sleep and check again. A doorbell covers producers on other CPUs. Blocking becomes a scheduler call, and arming adds to a per-CPU timer queue. | v0.4 |
-| Single-CPU descriptors and stacks, an owned frame pool and an elected crash reporter | Keep tested logic. Add per-CPU descriptors and stacks, and deliver stop requests to other CPUs. | v0.3 step 4 |
-| Spinlocks that panic on contention with one CPU online | Keep. Record the holder so a CPU taking a lock twice panics with others online. Disable preemption while a lock is held once threads are preemptible. | v0.3 step 4 and v0.4 |
+| Wait loop that masks interrupts and halts | Keep its rule: register the wakeup under the lock, then sleep and check again. A doorbell covers producers on other CPUs. Blocking becomes a scheduler call, and arming adds to a per-CPU timer queue. | v0.4 |
+| Per-CPU descriptors, blocks and guarded stacks, an owned frame pool and an elected crash reporter that stops other CPUs by NMI | Keep. Free a CPU's stacks only once CPUs can go offline. Add `swapgs` at the user boundary. | v0.5 |
+| Each CPU's 64 KiB kernel stack runs its idle loop and jobs | Keep for the scheduler and interrupts once threads have their own stacks. | v0.4 |
+| One job slot per CPU, posted by the boot CPU | Temporary. Run queues replace it, woken by the same doorbell and IPI. | v0.4 |
+| Spinlocks that record their holder and panic when the holder takes them again | Keep. Disable preemption while a lock is held once threads are preemptible. | v0.4 |
+| A boot check that CPUs agree on the TSC, reported but not enforced | Decide on offsets or pinning before threads move between CPUs. | v0.4 |
 | Kernel page tables and guards | Keep. Add shared mapping rules, invalidation and process address spaces. | v0.3 through v0.5 |
 | APIC routes, PIC fallback and keyboard queue | Keep diagnostics. Add safe wakeups and device-independent events. | v0.4 through v0.6 |
 | Built-in shell, editor, `sky` and `flight` | Reuse editing and drawing code in programs. Retain a small kernel recovery console. | An experimental editor in v0.5 grows into the everyday tools of v0.6 |
@@ -381,7 +385,9 @@ adoption. Record the reason when a decision changes.
 | 2026-12-15 | Owner | Make RealOS fast, responsive and efficient. Measure for a purpose, such as catching a regression or investigating something that feels sluggish. Don't spend development time chasing arbitrary benchmark numbers. |
 | 2026-12-15 | Owner | Step 9's experimental user-space editor validates the architecture. Where practical it evolves into the everyday editor of step 13 instead of being rewritten. |
 | 2026-12-15 | Interim | Keep third-party code permissive pending a project license. |
-| 2026-12-15 | Proposed | Use Limine for secondary CPU startup after validating the handoff. |
+| 2026-12-15 | Proposed | Use Limine for secondary CPU startup after validating the handoff. Validated in QEMU on 2026-12-16 with one to 14 CPUs. Adopt once the Dell starts its CPUs. |
+| 2026-12-16 | Proposed | Ask Limine to enable x2APIC, so firmware that locks x2APIC can still boot. QEMU now runs x2APIC, and xAPIC keeps a test of its own. |
+| 2026-12-16 | Proposed | Release other CPUs before clock calibration so they halt in RealOS instead of polling in Limine. The hardware report and the PIC shell leave them parked. |
 | 2026-12-15 | Proposed | Use FAT32 for EFI and evaluate a native copy-on-write filesystem alongside existing options for data. |
 | 2026-12-15 | Proposed | Port an existing AML interpreter to limit firmware maintenance. |
 

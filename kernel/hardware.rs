@@ -1,5 +1,6 @@
-//! Boot processor on a PC platform. Only one processor is active. The foreground is the
-//! only consumer of the keyboard queue and IRQ1 is its only producer.
+//! Boot processor on a PC platform. The shell runs on the boot CPU, which
+//! IRQ1 targets. The foreground is the only consumer of the keyboard queue
+//! and IRQ1 is its only producer. Other CPUs only run jobs.
 use crate::sync::{Local, Lock};
 use core::{
     arch::{asm, global_asm},
@@ -107,10 +108,19 @@ extern "C" fn timer_interrupt() {
 #[unsafe(no_mangle)]
 extern "C" fn local_timer_interrupt() {
     LOCAL_TICKS.fetch_add(1, Relaxed);
+    crate::cpus::this().timer.fetch_add(1, Relaxed);
     crate::apic::acknowledge();
 }
 
-/// Timer interrupts handled since boot: local APIC, then PIT.
+/// Another CPU posted work. The interrupt only ends a halt, and the woken
+/// CPU's wait loop finds the work.
+#[unsafe(no_mangle)]
+extern "C" fn wake_interrupt() {
+    crate::cpus::this().wakes.fetch_add(1, Relaxed);
+    crate::apic::acknowledge();
+}
+
+/// Timer interrupts handled since boot, on every CPU: local APIC, then PIT.
 pub fn timer_interrupts() -> (u64, u64) {
     (LOCAL_TICKS.load(Relaxed), TICKS.load(Relaxed))
 }
@@ -159,8 +169,8 @@ extern "C" fn keyboard_interrupt() {
 
 /// The primitives of realos::wait on the boot CPU. IRQ1 is routed to the
 /// boot CPU, where the shell also runs, so masking interrupts covers the
-/// queue check and the decision to halt. A producer on another CPU would
-/// need a realos::wait::Doorbell.
+/// queue check and the decision to halt. Other CPUs' jobs use a
+/// realos::wait::Doorbell instead, in crate::cpus.
 struct BootCpu;
 impl realos::wait::Idle for BootCpu {
     type Event = u8;

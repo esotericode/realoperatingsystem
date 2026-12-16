@@ -108,10 +108,10 @@ class Machine:
                 time.sleep(.008)
             time.sleep(.06)
 
-    def command(self, line, expected=None):
+    def command(self, line, expected=None, timeout=4):
         offset = len(self.log())
         self.type(line + "\n")
-        self.until(expected or f"$ {line}\n", offset)
+        self.until(expected or f"$ {line}\n", offset, timeout)
 
     def pixels(self, name=None):
         # PPM gives us a dependency-free pixel comparison, independent of PNG
@@ -313,10 +313,12 @@ def heap_used(vm):
 
 
 def frame_use(text):
-    """Free, managed and heap frames from the last memory status in text."""
+    """Free, managed and fixed frames from the last memory status in text:
+    the heap's and other CPUs' stacks, which stay mapped until shutdown."""
     free, managed = map(int, re.findall(r"4 KiB frames +(\d+) free / (\d+) managed", text)[-1])
     heap = int(re.findall(r"Kernel heap +\d+ KiB used / (\d+) MiB reserved", text)[-1])
-    return free, managed, heap * 256
+    stacks = re.findall(r"CPU stacks +\d+ CPUs, (\d+) frames", text)
+    return free, managed, heap * 256 + int(stacks[-1] if stacks else 0)
 
 
 def protections(vm):
@@ -437,6 +439,57 @@ def tsc_deadline():
         vm.close()
 
 
+def processors(cpus, label, accel="tcg", qemu_args=()):
+    """Every CPU QEMU starts comes online, takes tagged work after an IPI
+    woke it, agrees on the TSC and passes the sharing checks."""
+    vm = Machine(log=TARGET / f"cpus-{label}.log", ACCEL=accel, REALOS_CPUS=str(cpus),
+                 qemu_args=qemu_args)
+    try:
+        vm.until("ready\n", timeout=60)
+        log = vm.log()
+        assert f"[smp] released {cpus - 1} CPUs" in log, log
+        for n in range(1, cpus):
+            assert f"[smp] CPU {n} APIC {n}: tagged work done after an IPI woke it" in log, log
+        assert re.search(rf"\[smp\] TSC agrees across {cpus} CPUs, \d+ readings", log), log
+        assert f"[smp] {cpus} of {cpus} started CPUs online, {cpus - 1} idle" in log, log
+        assert "[irq] timer verified: Local APIC" in log, log
+        mode = "xAPIC" if "-x2apic" in " ".join(qemu_args) else "x2APIC"
+        assert f"[irq] {mode} + I/O APIC" in log, log
+        vm.command("clear")
+        offset = len(vm.log())
+        vm.command("cpus", "Processors")
+        def idle_rows():
+            return re.findall(r"^ +\d+ +\d+ +\d+ +\d+ +\d+  idle$", vm.log()[offset:], re.M)
+        end = time.monotonic() + 4
+        while len(idle_rows()) < cpus - 1 and time.monotonic() < end:
+            time.sleep(.05)
+        report = vm.log()[offset:]
+        assert f"{cpus} enabled in ACPI, {cpus} started, {cpus} online, {cpus - 1} idle" \
+            in report, report
+        assert len(idle_rows()) == cpus - 1 and "this CPU" in report, report
+        offset = len(vm.log())
+        vm.command("cpus test", "Sharing checks passed.", timeout=60)
+        report = vm.log()[offset:]
+        for row in (f"Lock         {cpus} CPUs x 20000 increments, total {cpus * 20000}",
+                    f"Heap         {cpus} CPUs x 5000 steps, no block overwritten, all freed",
+                    f"TSC agrees across {cpus} CPUs",
+                    f"Wakeups      {100 * (cpus - 1)} of {100 * (cpus - 1)} jobs answered"):
+            assert row in report, report
+        offset = len(vm.log())
+        vm.command("acpi", f"Running {cpus}")
+        vm.command("clear")
+        tables = protections(vm)
+        vm.command("memory", "MiB reserved")
+        free, managed, fixed = frame_use(vm.log()[offset:])
+        assert f"CPU stacks     {cpus - 1} CPUs, {(cpus - 1) * 48} frames" in vm.log()[offset:]
+        assert managed - free == tables + fixed, (free, managed, tables, fixed)
+        idle_without_timer(vm, "Local APIC")
+        print(f"{cpus} CPUs online under {accel.upper()} ({label}): tagged work, IPI wakeups, "
+              "TSC agreement, lock, heap and stack accounting passed", flush=True)
+    finally:
+        vm.close()
+
+
 def pit_clock():
     vm = Machine(machine="q35,hpet=off", log=TARGET / "pit-clock.log")
     try:
@@ -487,8 +540,9 @@ def test(vm):
     print("Line editing, history, error recovery, help and timer passed", flush=True)
 
     vm.command("clear")
-    vm.command("dmesg", "[13] Interactive shell")
-    assert "[02] Processor check" in vm.log() and "[07] Clock calibration" in vm.log()
+    vm.command("dmesg", "[15] Interactive shell")
+    assert "[02] Processor check" in vm.log() and "[08] Clock calibration" in vm.log()
+    assert "[smp] the boot CPU is the only one" in vm.log()
     vm.command("disk", "No data disk. Files stay in RAM.")
     check_cpu(vm, "HPET")
     vm.command("display", "Console cell")
@@ -1113,6 +1167,13 @@ if __name__ == "__main__":
     pit_clock()
     no_pit()
     tsc_deadline()
+    processors(2, "2")
+    processors(8, "8")
+    processors(4, "xapic", qemu_args=("-cpu", "max,-x2apic"))
+    if os.access("/dev/kvm", os.R_OK | os.W_OK):
+        processors(8, "kvm", accel="kvm")
+    else:
+        print("KVM multiprocessor run skipped: no usable /dev/kvm", flush=True)
     restart()
     for model in ("q35", "pc"):
         for legacy in (False, True):

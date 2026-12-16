@@ -15,6 +15,7 @@ pub mod heap;
 pub mod i8042;
 mod keyboard;
 pub mod lock;
+pub mod mailbox;
 pub mod nvme;
 pub mod paging;
 pub mod path;

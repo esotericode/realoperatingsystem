@@ -24,7 +24,8 @@ console available even if the compositor fails.
 
 ## Kernel boundaries
 
-RealOS runs a modular monolithic Rust kernel on one boot CPU. Keep privileged
+RealOS runs a modular monolithic Rust kernel. The shell runs on the boot
+CPU and the [other processors](#processors) take short jobs. Keep privileged
 operations in the platform layer and prefer ordinary, testable Rust elsewhere.
 These boundaries describe the kernel today. The [architecture](ARCHITECTURE.md)
 describes where they are going, including several CPUs, threads, user
@@ -39,8 +40,8 @@ programs and a driver model, and which of today's choices are stopgaps.
   responses reserved. Keep bootloader memory reserved while any responses are
   still in use. The [kernel heap](#kernel-heap) takes a fixed share at boot.
 - **Interrupts.** Discover controllers and interrupt overrides from ACPI.
-  Route the keyboard through the I/O APIC to the boot CPU and wake it with
-  the local APIC timer at each deadline. Keep the legacy PIC and its
+  Route the keyboard through the I/O APIC to the boot CPU and wake each
+  CPU with its local APIC timer at a deadline or another CPU's IPI. Keep the legacy PIC and its
   periodic PIT for diagnosis on compatible hardware. Queue input, then
   decode it, run commands and draw in the foreground. Sleep between events.
 - **Sharing.** Give every piece of shared kernel state an owner or a lock
@@ -194,13 +195,17 @@ Check all kernel pages, the active framebuffer base and the guard gaps
 before loading CR3. Flush global translations when switching. The page
 table frames themselves remain writable to the kernel for later mappings.
 Loader memory remains reserved. No heap, secondary CPUs or user address
-spaces participate in this transition. The heap is mapped afterwards.
+spaces participate in this transition. The heap is mapped afterwards,
+then the other CPUs' stacks, before any [other CPU](#processors) uses
+these tables.
 
 Seven unmapped pages border six stacks, with neighbors sharing one guard.
 Separate 32 KiB stacks receive double faults, page faults, NMIs and machine
 checks via the CPU interrupt stack table. A sixth stack runs the final
 reporter. Only the CPU [elected to report](#crash-reports) switches to it. Guards become active at the root switch and catch accesses to the
 guard pages. A jump over an entire guard can still corrupt adjacent memory.
+Each other CPU has its own kernel and interrupt stacks between guards in
+a [separate window](#stacks-and-descriptors). `protect` checks them too.
 
 ## Clock
 
@@ -272,10 +277,11 @@ This guard has no conversion to seconds.
 
 `flight` keeps its existing 20 ms frame interval, preserves the next
 deadline across small delays and skips accumulated frames if necessary.
-It [waits](#waiting) for a key or that deadline. No other CPU runs yet.
+It [waits](#waiting) for a key or that deadline. Other CPUs read the
+same calibrated counter, and startup [checks that they agree](#clock-agreement).
 A missing invariant flag is visible in `cpu`.
-A boot measurement cannot rule out later rate changes, suspend effects
-or cross-CPU offsets. Check these before relying on migration or resume.
+A boot measurement cannot rule out later rate changes or suspend effects.
+Check these before relying on resume.
 
 ### Evidence
 
@@ -293,8 +299,10 @@ Physical calibration still needs a Dell test.
 
 ## Interrupt delivery
 
-The shell respects the existing local APIC mode. Use the x2APIC path
-only if the firmware already enabled it. Route only the keyboard, with a
+The shell uses the local APIC mode Limine leaves. The [processor
+request](#startup) asks Limine to enable x2APIC where the processor
+supports it, so QEMU guests run in x2APIC mode and `-cpu max,-x2apic`
+tests xAPIC. Route only the keyboard, with a
 physical destination ID below 255, and let the local APIC timer wake the
 CPU. Keep the PIC masked during APIC use. Before committing either route,
 an unsupported configuration can select the PIC if ACPI advertises it or
@@ -323,8 +331,11 @@ avoid missing a wakeup. Preserve that ordering or revisit the design when
 adding more CPUs or tasks.
 
 Vectors 32 and 33 serve ISA IRQs 0 and 1 through either controller, 39
-the PIC's spurious IRQ 7, 0xF0 the local timer and 0xFF the local APIC's
-spurious interrupt. Any other vector produces a fatal report.
+the PIC's spurious IRQ 7, 0xF0 the local timer, 0xF1 a wakeup from
+[another CPU](#jobs-and-wakeups) and 0xFF the local APIC's spurious
+interrupt. Any other vector produces a fatal report. NMIs are always
+fatal, because the [crash reporter](#crash-reports) uses them to stop
+other CPUs.
 
 ## Waiting
 
@@ -387,7 +398,7 @@ prepares APIC routing.
 `acpi` names the timer and counts its interrupts. In QEMU:
 
 ```
-Active IRQs  xAPIC + I/O APIC
+Active IRQs  x2APIC + I/O APIC
 Wake timer   Local APIC one-shot, 62499827 Hz +/- 22 ppm
 Timer IRQs   2 local APIC, 0 PIT
 ```
@@ -399,7 +410,8 @@ RealOS idles with `hlt` alone, which requests C1. Without ARAT
 (CPUID.06H:EAX[2]), Intel documents that the local timer may stop in
 deeper C-states, and Linux backs it up with another timer only for those
 states. Deeper idle states will need ARAT or another wake source. Each
-CPU has its own local timer, but only the boot CPU runs.
+CPU has its own local timer in the mode the boot CPU chose. Today only
+the shell arms one after startup.
 
 ### Evidence
 
@@ -425,34 +437,36 @@ deadline, so every other guest uses the one-shot timer. `make usb-test`
 repeats the idle and flight checks with eight CPUs and flies on the PIC
 shell, whose PIT still ticks. `make crash-test` masks the local timer
 after the commit to check its report and boots the PIC shell without a
-PIT. Firmware that leaves x2APIC enabled and the Dell's timer remain
+PIT. The smoke suite also boots in xAPIC mode. The Dell's timer remains
 untested.
 
 ## Sharing
 
-One CPU runs RealOS today, but [processor bring-up](ROADMAP.md#next-task)
-will let other CPUs run kernel code. Each piece of shared state therefore
-has an owner or a lock, recorded here and beside the code, following the
+Every CPU Limine starts runs kernel code, as described in
+[processors](#processors). Each piece of shared state therefore has an
+owner or a lock, recorded here and beside the code, following the
 [concurrency rules](ARCHITECTURE.md#concurrency). An owner is preferred
 where one is natural. Rust's borrow rules then enforce it.
 
 | State | Reached by | Protection | Changes when |
 | --- | --- | --- | --- |
 | [Kernel heap](#kernel-heap) | Any code outside interrupt handlers | `Lock` | |
-| Frame pool and page tables | The shell, through `&mut Memory` | Owner | Other CPUs start. The boot CPU allocates their stacks first. While they run, mappings may only be added. Removing or restricting one needs a TLB shootdown |
+| Frame pool and page tables | The boot CPU, through `&mut Memory` | Owner. Other CPUs' stacks are mapped before release, and the release alias is removed before any other CPU loads the tables. While they run, mappings may only be added | Removing or restricting a mapping needs a TLB shootdown |
 | Serial port | Any code outside interrupt handlers | `Lock` for each record. The crash reporter bypasses it | |
 | CMOS index and data | `date` | `Lock` for each access pair | |
 | PCI configuration ports | Storage | `Lock` for each access | |
-| Keyboard queue | IRQ1 produces and the shell consumes, both on the boot CPU | One producer and one consumer. Masked interrupts while [waiting](#waiting) | The consumer can run on another CPU. Use a [doorbell](#waking-another-cpu) |
+| Keyboard queue | IRQ1 produces and the shell consumes, both on the boot CPU | One producer and one consumer. Masked interrupts while [waiting](#waiting) | The consumer moves to another CPU. Use a [doorbell](#waking-another-cpu) |
 | Keyboard controller ports | Setup, then IRQ1. Restart writes one command | Owner: IRQ1 after setup. The restart command reads nothing back | |
 | Framebuffer | The console, lent to `flight` | Owner. The crash reporter takes over | A compositor owns it |
-| Local APIC timer | The boot CPU's waits | Per-CPU registers. Mode and rate are written before use | Each CPU gets its own timer |
+| Local APIC and its timer | Each CPU's waits and startup. The boot CPU sends IPIs | Per-CPU registers. Mode and rate are written before other CPUs start their timers | |
 | I/O APIC, PIC and PIT | Interrupt setup with interrupts masked. Handlers acknowledge the PIC | Boot setup | Drivers change routes at run time |
-| Descriptor tables | The boot CPU at entry | Written once, then read-only | Each CPU gets its own GDT and TSS. The IDT stays shared |
-| Entry and interrupt stacks | The boot CPU | Per CPU | Each CPU gets its own, with guards |
+| Descriptor tables | Each CPU at entry | Per-CPU GDT and TSS, written before release. The IDT is shared and read-only | |
+| Entry and interrupt stacks | Each CPU | Per CPU, between guards | Threads get their own stacks |
 | Reporter stack | The elected reporter | [Election](#crash-reports) before use | |
-| Clock | Any context | Published once. Readers keep an atomic maximum | Step 4 checks that CPUs agree |
-| Crash state | Failing CPUs | Atomics | Step 4 delivers stop requests |
+| CPU list and blocks | Any CPU and the crash reporter | Published once before release. Other CPUs touch only a block's atomics, doorbell and mailbox | |
+| A CPU's mailbox | The boot CPU posts and that CPU takes | Senders take turns with a `Lock`. One slot with tickets | A run queue per CPU |
+| Clock | Any context | Published once. Readers keep an atomic maximum. Startup [checks agreement](#clock-agreement) | |
+| Crash state | Failing CPUs | Atomics. Stop requests arrive by NMI | |
 | Data disk and files | Storage, held by the shell | Owner | Driver threads |
 | Power and reset ports | `shutdown` and `reboot` | Owner | Other CPUs stop first |
 | Boot stage, interrupt and overflow counts | Boot, handlers and reports | Atomics | |
@@ -473,11 +487,12 @@ first `IrqLock` users will be wakeups sent from interrupt handlers.
 Once threads are preemptible in v0.4, holding any lock will also disable
 preemption, so a holder cannot be switched out while others spin.
 
-A lock that is held when no other CPU is online can only be held by this
-CPU, by code that a handler interrupted or by a holder taking it again.
-Spinning would never end, so the lock panics at the caller with the
-lock's name. With several CPUs online it spins. Step 4 will record the
-holder so that taking a lock twice still panics.
+Each lock records its holder's CPU number in one atomic word, which is
+also the lock itself. A CPU that finds its own number there was
+interrupted while holding the lock or is taking it again. Spinning would
+never end, so the lock panics at the caller with the lock's name. A lock
+held by another CPU is waited for. The kernel reads its CPU number from
+the [per-CPU block](#stacks-and-descriptors) through GS.
 
 Holders never wait for input or sleep. The keyboard wait asserts that
 interrupts are enabled, which catches `IrqLock` holders but not `Lock`
@@ -509,11 +524,21 @@ to a second, as Linux's
 does. It reports how many did not stop. It takes no locks, because a
 stopped CPU may hold one. It writes serial output directly, draws on a
 new framebuffer descriptor, never allocates and reads the clock through
-atomics. Without a clock no other CPU can have started, and the wait ends
-at once. Today only the boot CPU runs, so there is nothing to wait for.
-Step 4 will deliver the request. A CPU spinning with interrupts masked
-can only be stopped by an NMI, as in Linux. A reporter that fails again
-stops its own CPU, and its report stays incomplete.
+atomics. A CPU spinning with interrupts masked can only be stopped by an
+NMI, so the request is an NMI to each CPU that has joined. Linux falls
+back to NMIs after a stop interrupt. RealOS has no other use for NMIs,
+so it starts with them. The CPU's NMI handler loses the election and
+stops. Other CPUs are released before the clock is calibrated. Until
+then the wait is bounded by 2^30 TSC counts, about a third of a second
+at 3 GHz and a second at 1 GHz. The report names this CPU and says how
+many others stopped, or in gold how many did not. A reporter that fails
+again stops its own CPU, and its report stays incomplete.
+
+A CPU joins before it runs code a reporter may need to stop. Joining and
+the election form a pair of sequentially consistent stores and loads, as
+in the [doorbell](#waking-another-cpu). Either the reporter sees the CPU
+online and interrupts it, or the joining CPU sees the report and stops
+itself.
 
 ### Waking another CPU
 
@@ -527,8 +552,8 @@ producer sees the waiter. Interrupts stay masked from the check to
 `sti; hlt`, so a wakeup that arrives first still ends the halt.
 
 The keyboard wait keeps masking, because IRQ1 is routed to the boot CPU,
-where the shell runs. Step 4's idle CPUs will be the doorbell's first
-users. Threads in v0.4 will block by the same rule.
+where the shell runs. [Idle CPUs](#jobs-and-wakeups) use a doorbell, and
+threads in v0.4 will block by the same rule.
 
 ### Evidence
 
@@ -549,8 +574,187 @@ rings and a waiter that never announces itself.
 In QEMU, `make crash-test` faults after a completed report. That CPU
 stops without a second report and the screen stays unchanged. If every
 failure won the election, the fault would draw its own report and the
-case would fail. The full suites show unchanged single-CPU behavior.
-Contention between real CPUs waits for step 4.
+case would fail. [Processor evidence](#evidence-3) repeats the lock and
+heap tests on real CPUs and stops them with NMIs.
+
+## Processors
+
+Limine starts every CPU that ACPI enables and parks each one until the
+kernel writes an entry address. [cpus.rs](../kernel/cpus.rs) releases
+them, gives each its own state and starts its timer. The `cpus` command
+lists what each CPU is doing.
+
+```
+Processors   8 enabled in ACPI, 8 started, 8 online, 7 idle
+CPU  APIC  Timer IRQs  Wakeups  Jobs  State
+  0     0           2        0     0  this CPU
+  1     1           2        3     3  idle
+```
+
+`cpus test` repeats the [host sharing tests](#evidence-2) on every
+online CPU. They contend for a lock, allocate and check heap blocks,
+compare clocks and wake each idle CPU 100 times.
+
+The hardware report, the keyboard check and the PIC shell leave the other
+CPUs parked by Limine. They run on one CPU as before. On the PIC path the
+local APICs cannot interrupt the boot CPU, and its PIT tick serves only
+that CPU. `cpus` then reports the parked count.
+
+### Startup
+
+[Limine's multiprocessor request](REFERENCES.md#processor-startup-and-timekeeping)
+starts the CPUs in turn before the kernel runs. Limine sends INIT, waits
+10 ms and sends two startup IPIs to each, as the SDM's MP initialization
+protocol describes. It waits up to a second for each CPU and lists only
+those that arrived. Each parked CPU polls its record on Limine's page
+tables and stack. With MONITOR and MWAIT it sleeps in MWAIT. Otherwise
+it spins.
+
+The request sets Limine's x2APIC flag. Without it, Limine returns a CPU
+that firmware left in x2APIC mode to xAPIC, and stops if firmware locked
+x2APIC. Some firmware locks it when interrupt remapping is enabled. With
+the flag, Limine enables x2APIC where the processor supports it, unless
+the ACPI DMAR table opts out. Every CPU then uses the same mode, which
+the kernel checks.
+
+A spinning CPU costs power, and under a hypervisor it costs host time.
+QEMU 11.1.4 offers no MONITOR to KVM guests with `-cpu max`. With eight
+virtual CPUs on a 14-thread laptop, seven spinning CPUs disturbed the
+boot CPU's HPET and PIT trials, and calibration failed. Two to six CPUs
+worked. Passing MWAIT through with `-overcommit cpu-pm=on` did not help,
+because a virtual CPU waiting in MWAIT still holds its host thread.
+RealOS therefore releases the CPUs as soon as its page tables and heap
+exist, before calibration. A released CPU needs no clock to reach its
+halt, and a halted virtual CPU gives its host thread back.
+
+The hardware report leaves them parked, so the same disturbance remains
+there under KVM. With eight CPUs its calibration failed in two of four
+runs, and the report explained the failure as designed. TCG guests and
+the 14-CPU KVM run calibrated. The Dell's processor offers MONITOR, so
+Limine should park its CPUs in MWAIT. The next hardware session checks
+the report's calibration there.
+
+1. The boot CPU maps each CPU's [stacks](#stacks-and-descriptors) and
+   prepares its block, GDT and TSS. It publishes the list of blocks.
+2. Limine's records live in bootloader memory, which the kernel maps
+   read-only. The boot CPU maps the records' pages writable at a
+   temporary address. For each CPU it writes the block's address to the
+   record's `extra` field and then the entry address, as the protocol
+   requires. It removes the mapping and invalidates it before any other
+   CPU can use these page tables. No TLB shootdown is needed.
+3. It publishes the kernel's page tables. A released CPU first sets its
+   GS base to its block, then waits on Limine's page tables until it sees
+   the kernel's. It uses no stack until it switches, because the kernel
+   maps Limine's stacks read-only.
+4. The CPU loads its own descriptors and joins the [stop
+   protocol](#crash-reports). It enables its local APIC with the timer
+   masked and checks that its APIC ID matches Limine's. It then halts in
+   its [idle loop](#jobs-and-wakeups) with no timer armed.
+
+The bootloader-reclaimable memory that holds the records and parked
+stacks stays reserved. A CPU Limine never released still uses it.
+
+Once the boot CPU's own timer works, it sends each CPU a first job.
+That job starts the CPU's timer in the boot CPU's mode and requires two
+interrupts within a second each, as the boot CPU's check does. A second
+job, tagged with the CPU's number and APIC ID, checks that a halted CPU
+wakes on an IPI. Then the CPUs [check their clocks](#clock-agreement).
+A serial line records each step.
+
+A CPU moves from released to starting when it arrives, to ready when it
+takes jobs, then to online once its timer works. It can also fail with a
+reason, which `cpus` shows. The boot CPU waits two seconds for each to
+arrive. Limine has already seen each CPU respond, so a healthy CPU
+arrives within microseconds. The bound only ends a wait for a broken one,
+which becomes abandoned. If it arrives later it finds that state and
+halts.
+
+### Stacks and descriptors
+
+Each CPU's block holds its number, APIC ID, stacks, state, doorbell,
+mailbox, counters, GDT and TSS. GS holds the block's address from the
+CPU's first instruction in RealOS. The boot CPU's block is static, and
+`_start` sets GS before `kmain`. Descriptor loads leave GS alone, because
+loading the selector clears the base. There is no `swapgs`, since no
+code runs in user mode yet. Protected programs in v0.5 need it at every
+entry from user mode.
+
+The other CPUs' stacks live in their own window. Each CPU has a 256 KiB
+slot by number. The slot holds a 64 KiB kernel stack and four 32 KiB
+stacks for double faults, page faults, NMIs and machine checks, with an
+unmapped page before and after each. That is 48 frames per CPU, never
+freed. The IDT and the single reporter stack are shared. The first slot
+holds the temporary release mapping, which is gone before other CPUs
+use these tables.
+
+The 64 KiB kernel stack serves only the idle loop and short jobs. The
+boot CPU keeps its 512 KiB stack for the shell. Threads in v0.4 get
+their own guarded stacks, and each CPU's stack then only runs its
+scheduler and interrupts.
+
+### Jobs and wakeups
+
+An idle CPU waits through the same [loop](#waiting) as the shell. Its
+event is a job in its [mailbox](../src/mailbox.rs) rather than a key,
+and it waits without a deadline, so no timer runs. It announces itself
+on its [doorbell](#waking-another-cpu) before checking the mailbox. A
+sender posts a job, takes a ticket, rings and sends a fixed IPI on vector
+0xF1 if the CPU may be halted. The handler counts and acknowledges. Jobs
+run with interrupts enabled and return one word, which the sender
+collects with its ticket. A sender waits for an answer for a bounded
+time. Senders take turns with a lock, and the mailbox holds one job.
+
+IPIs always name one CPU. Broadcast shorthands are never used, because a
+CPU still parked by Limine has no RealOS interrupt table. In xAPIC mode
+the sender masks interrupts while it writes the two command registers
+and waits a bounded time for the previous IPI to be accepted. x2APIC
+writes one register.
+
+The mailbox is a stand-in for scheduling. Threads in v0.4 replace jobs
+with run queues, and the same doorbell rule wakes an idle CPU when its
+queue changes.
+
+### Clock agreement
+
+Every CPU reads one calibrated TSC rate, so CPUs must agree on the TSC
+itself. The check follows Linux's `check_tsc_warp`. For 20 ms all online
+CPUs take turns under one lock. Each reads a serialized TSC and compares
+it with the last reading any CPU took. A smaller reading means its TSC is
+behind another CPU's. The kernel's spinlock is not fair, and under KVM
+one CPU kept retaking it. A CPU that has just read now lets another go
+first, for up to 1,000 pause instructions, so the readings alternate.
+
+The boot log and `cpus test` give the largest step backwards in counts,
+or report agreement. The monotonic clock also keeps an atomic maximum
+across all CPUs, so no reading precedes one another CPU already returned.
+A disagreement is reported but changes nothing yet. Before v0.4 moves
+threads between CPUs, it must lead to a decision: offset the TSC or keep
+threads on their CPU.
+
+### Evidence
+
+Host tests cover the lock's holder, the stop protocol and the mailbox.
+A lock held by this CPU panics, and one held by another thread is waited
+for. Eight CPUs fail together in each of 200 rounds and one reports. A
+CPU that joins during a report stops in each of 500 rounds. A reporter
+counts a CPU that never stops and never waits without peers. The mailbox
+takes one job at a time and returns each of 20,000 results to a sleeping
+owner. Paging tests remove only whole ranges of small pages. Three
+deliberate bugs in the stop protocol each fail a test.
+
+`make smoke` boots one CPU, two, eight and four in xAPIC mode under TCG,
+and eight under KVM when available. Each CPU logs tagged work after an
+IPI woke it. The clocks agree and `cpus test` passes. The frame count
+includes the stacks, and an idle prompt still arms no timer.
+`make usb-test` brings eight CPUs online from the USB image.
+`make crash-test` panics on the boot CPU and on another CPU, with four
+CPUs. Each time the other three stop. A CPU that ignores its NMI is
+reported in gold. A real NMI reaches all four, one reports and the rest
+stop. Without a clock, the boot CPU stops three halted CPUs before
+calibration.
+
+Untested: firmware that locks x2APIC, a CPU that never arrives, a CPU
+whose timer fails and the Dell's processors.
 
 ## Latitude 5520 keyboard handoff
 
@@ -759,8 +963,8 @@ so host tests cover alignment, exhaustion, reuse, in-place resizing and
 [GlobalAlloc adapter](../kernel/heap.rs). A [lock](#locks) guards the
 arena. Interrupt handlers do bounded work and must never allocate, so the
 lock leaves interrupts enabled. A handler that tried would find the lock
-held by the code it interrupted. With one CPU online, the lock then
-panics instead of spinning forever. The crash reporter never
+held by the code it interrupted. The lock sees its own CPU as the holder
+and panics instead of spinning forever. The crash reporter never
 allocates, so it still works when the heap is full or corrupt. An
 infallible allocation that fails ends in that report. Code that can run
 out of memory in normal use, such as the editor, must use fallible

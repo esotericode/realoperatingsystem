@@ -20,14 +20,23 @@ CASES = {
     "oom": ("Rust kernel panic", "memory allocation of 1073741824 bytes failed"),
     "invalid": ("Invalid instruction    /    vector 6", "could not execute"),
     "early": ("Rust kernel panic", "Console has not started yet", "kernel/crash.rs"),
-    "panic": ("Rust kernel panic", "Diagnostic test panic", "kernel/crash.rs"),
+    "panic": ("Rust kernel panic", "Diagnostic test panic", "kernel/crash.rs",
+              "CPU       0 of 4    /    other CPUs stopped: 3"),
+    # The last of four CPUs fails while the boot CPU waits for a key.
+    "cpu-panic": ("Rust kernel panic", "Diagnostic test panic on another CPU",
+                  "CPU       3 of 4    /    other CPUs stopped: 3"),
+    # The boot CPU fails and the last CPU ignores the stop request.
+    "deaf": ("Rust kernel panic", "Diagnostic test panic",
+             "CPU       0 of 4    /    other CPUs that did not stop: 1"),
     # The reporter faults after the report. That CPU must stop silently.
     "second": ("Rust kernel panic", "First of two failures", "kernel/crash.rs"),
     # The local timer is masked after the commit, so its interrupt never comes.
-    "silent-timer": ("Rust kernel panic", "No timer interrupt via xAPIC + I/O APIC one-shot",
+    "silent-timer": ("Rust kernel panic", "No timer interrupt via x2APIC + I/O APIC one-shot",
                      "kernel/hardware.rs"),
 }
 STAGES = {"early": "Console setup", "silent-timer": "Timer setup"}
+# Other cases run on one CPU, which the report names alone.
+CPUS = {"panic": 4, "cpu-panic": 4, "deaf": 4, "second": 2}
 
 
 def with_cmdline(source, image, cmdline, elf=None):
@@ -44,13 +53,17 @@ def test(case, expected):
     with_cmdline(TARGET / "realos.img", image, case, ELF)
     try:
         stage = STAGES.get(case, "Interactive shell")
-        check_report(case, image, ELF, "q35", stage, expected)
+        cpus = CPUS.get(case, 1)
+        if cpus == 1:
+            expected = (*expected, "CPU       0 of 1\n")
+        check_report(case, image, ELF, "q35", stage, expected, cpus=cpus)
     finally:
         image.unlink(missing_ok=True)
 
 
-def check_report(case, image, elf, machine, stage, expected, qemu_args=()):
-    vm = Machine(image, ROOT / f"{case}.log", machine=machine, qemu_args=qemu_args)
+def check_report(case, image, elf, machine, stage, expected, qemu_args=(), cpus=1):
+    vm = Machine(image, ROOT / f"{case}.log", machine=machine, qemu_args=qemu_args,
+                 REALOS_CPUS=str(cpus))
     try:
         if case == "nmi":
             vm.until("ready\n", timeout=25)
@@ -77,7 +90,8 @@ def check_report(case, image, elf, machine, stage, expected, qemu_args=()):
             location = subprocess.check_output(["addr2line", "-e", elf, rip], text=True).strip()
             assert "kernel/crash.rs:" in location, location
             print(f"{case} at {rip} ({location})", flush=True)
-        if case == "second":
+        if case in ("second", "cpu-panic", "deaf", "nmi"):
+            # Only one CPU reports, even when several fail or receive an NMI.
             time.sleep(.5)
             assert vm.log().count("REALOS HALTED") == 1, vm.log()
             assert "Invalid instruction" not in vm.log(), vm.log()
@@ -99,8 +113,11 @@ if __name__ == "__main__":
     normal = TARGET / "x86_64-unknown-none/release/realos"
     check_report("no-tsc", TARGET / "realos.img", normal, "q35", "Processor check",
                  ("Processor lacks TSC.", "before the clock"), ("-cpu", "max,-tsc"))
+    # Released CPUs halt before calibration. Without a clock, the reporter
+    # still stops them and bounds its wait.
     check_report("no-clock", TARGET / "realos.img", normal, "q35,hpet=off,pit=off",
-                 "Clock calibration", ("No usable TSC calibration", "before the clock"))
+                 "Clock calibration", ("No usable TSC calibration", "before the clock",
+                                       "CPU       0 of 4    /    other CPUs stopped: 3"), cpus=4)
     check_report("no-keyboard", TARGET / "realos.img", normal, "q35,i8042=off",
                  "i8042 keyboard setup", ("i8042 status port unavailable (0xff)",))
     # The APIC shell no longer needs the PIT. The PIC diagnostic path still
@@ -112,5 +129,7 @@ if __name__ == "__main__":
                      "Timer setup", ("No timer ticks via 8259 PIC",))
     finally:
         pic.unlink(missing_ok=True)
+    # QEMU delivers the NMI to every CPU at once. One reports.
     check_report("nmi", TARGET / "realos.img", normal, "q35",
-                 "Interactive shell", ("Non-maskable interrupt", "NMI (IST 3)"))
+                 "Interactive shell", ("Non-maskable interrupt", "NMI (IST 3)",
+                                       "of 4    /    other CPUs stopped: 3"), cpus=4)

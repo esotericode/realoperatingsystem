@@ -66,8 +66,9 @@ fn describe_tables(out: &mut impl Write, platform: &Discovery, limit: usize) {
     let root = if p.xsdt { "XSDT" } else { "RSDT" };
     let _ = writeln!(
         out,
-        "ACPI {root}    CPUs enabled {}    Running 1",
-        p.processors
+        "ACPI {root}    CPUs enabled {}    Running {}",
+        p.processors,
+        crate::cpus::online()
     );
     let _ = writeln!(out, "Local APIC   {:#010x}", p.lapic);
     for io in p.controllers().iter().take(limit) {

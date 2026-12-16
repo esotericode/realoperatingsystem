@@ -24,8 +24,8 @@ impl realos::lock::Cpu for Local {
             unsafe { asm!("sti", options(nostack)) }
         }
     }
-    fn others() -> bool {
-        crate::processor::online() > 1
+    fn id() -> u32 {
+        crate::cpus::number()
     }
 }
 

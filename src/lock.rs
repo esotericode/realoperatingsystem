@@ -8,15 +8,16 @@
 //! and restores them after release, so a handler on the same CPU waits
 //! until the holder is done. A holder must never sleep.
 //!
-//! A held lock found while no other CPU is online can only be held by
-//! this CPU: a handler interrupted its holder or the holder took it again.
-//! Spinning would never end, so the lock panics at the caller instead.
+//! A lock records the CPU that holds it. A CPU that finds itself holding
+//! the lock it wants would spin forever: a handler interrupted the holder,
+//! or the holder took the lock again. The lock panics at the caller
+//! instead. Another CPU's hold is waited for.
 use core::{
     cell::UnsafeCell,
     marker::PhantomData,
     ops::{Deref, DerefMut},
     sync::atomic::{
-        AtomicBool,
+        AtomicU32,
         Ordering::{Acquire, Relaxed, Release},
     },
 };
@@ -27,14 +28,20 @@ pub trait Cpu {
     fn mask() -> bool;
     /// Unmask this CPU's interrupts if `enabled`.
     fn restore(enabled: bool);
-    /// Whether a CPU other than this one could hold a lock.
-    fn others() -> bool;
+    /// This CPU's number, unique among the CPUs that can take a lock.
+    /// `u32::MAX` is reserved.
+    fn id() -> u32;
 }
+
+/// Nobody holds the lock.
+const FREE: u32 = u32::MAX;
 
 /// A spinlock. `MASK` selects whether it masks local interrupts.
 pub struct Spin<T, C, const MASK: bool> {
     name: &'static str,
-    held: AtomicBool,
+    // FREE, or the number of the CPU that holds the lock. One atomic, so
+    // a handler that interrupts the acquiring CPU sees either state whole.
+    holder: AtomicU32,
     value: UnsafeCell<T>,
     cpu: PhantomData<fn() -> C>,
 }
@@ -44,7 +51,7 @@ pub type Lock<T, C> = Spin<T, C, false>;
 /// For state an interrupt handler on the same CPU may also take.
 pub type IrqLock<T, C> = Spin<T, C, true>;
 
-// SAFETY: the flag admits one guard at a time, and the value moves to
+// SAFETY: the holder admits one guard at a time, and the value moves to
 // whichever CPU holds it, so sharing the lock needs only T: Send.
 unsafe impl<T: Send, C, const MASK: bool> Sync for Spin<T, C, MASK> {}
 
@@ -53,19 +60,20 @@ impl<T, C: Cpu, const MASK: bool> Spin<T, C, MASK> {
     pub const fn new(name: &'static str, value: T) -> Self {
         Self {
             name,
-            held: AtomicBool::new(false),
+            holder: AtomicU32::new(FREE),
             value: UnsafeCell::new(value),
             cpu: PhantomData,
         }
     }
 
-    /// Wait for the lock. Panics if only this CPU could be holding it.
+    /// Wait for the lock. Panics if this CPU already holds it.
     #[track_caller]
     pub fn lock(&self) -> Guard<'_, T, C, MASK> {
         let enabled = MASK && C::mask();
-        while self.held.swap(true, Acquire) {
-            assert!(C::others(), "{} lock already held on this CPU", self.name);
-            while self.held.load(Relaxed) {
+        let me = C::id();
+        while let Err(holder) = self.holder.compare_exchange(FREE, me, Acquire, Relaxed) {
+            assert!(holder != me, "{} lock already held on this CPU", self.name);
+            while self.holder.load(Relaxed) != FREE {
                 core::hint::spin_loop();
             }
         }
@@ -88,7 +96,7 @@ pub struct Guard<'a, T, C: Cpu, const MASK: bool> {
 impl<T, C: Cpu, const MASK: bool> Deref for Guard<'_, T, C, MASK> {
     type Target = T;
     fn deref(&self) -> &T {
-        // SAFETY: the guard owns the flag, so no other reference exists.
+        // SAFETY: the guard holds the lock, so no other reference exists.
         unsafe { &*self.lock.value.get() }
     }
 }
@@ -102,7 +110,7 @@ impl<T, C: Cpu, const MASK: bool> DerefMut for Guard<'_, T, C, MASK> {
 
 impl<T, C: Cpu, const MASK: bool> Drop for Guard<'_, T, C, MASK> {
     fn drop(&mut self) {
-        self.lock.held.store(false, Release);
+        self.lock.holder.store(FREE, Release);
         if MASK {
             C::restore(self.enabled);
         }
@@ -118,20 +126,27 @@ mod tests {
         boxed::Box,
         cell::{Cell, RefCell},
         string::String,
-        sync::atomic::{AtomicU8, Ordering},
+        sync::{
+            Barrier,
+            atomic::{AtomicBool, AtomicU8, Ordering},
+        },
         thread, vec,
         vec::Vec,
     };
 
     /// Host threads standing in for CPUs. They have no interrupts.
     struct Threads;
+    static NEXT: AtomicU32 = AtomicU32::new(1);
+    std::thread_local! {
+        static ID: u32 = NEXT.fetch_add(1, Ordering::Relaxed);
+    }
     impl Cpu for Threads {
         fn mask() -> bool {
             false
         }
         fn restore(_: bool) {}
-        fn others() -> bool {
-            true
+        fn id() -> u32 {
+            ID.with(|id| *id)
         }
     }
 
@@ -230,8 +245,8 @@ mod tests {
                 }
             }
         }
-        fn others() -> bool {
-            false
+        fn id() -> u32 {
+            0
         }
     }
     fn deliver(handler: fn()) {
@@ -279,7 +294,7 @@ mod tests {
     }
 
     #[test]
-    fn a_lock_held_on_the_only_cpu_panics_instead_of_spinning() {
+    fn a_lock_held_by_this_cpu_panics_instead_of_spinning() {
         fn handler() {
             *PLAIN.lock() += 1;
         }
@@ -299,5 +314,27 @@ mod tests {
         // Unwinding released the lock, and an unheld lock never panics.
         raise(handler);
         assert_eq!(*PLAIN.lock(), 1);
+    }
+
+    // A lock held by another CPU is waited for, however long it is held.
+    #[test]
+    fn a_lock_held_by_another_cpu_is_waited_for() {
+        let shared: Lock<u32, Threads> = Lock::new("Shared", 0);
+        let (held, released) = (Barrier::new(2), AtomicBool::new(false));
+        thread::scope(|s| {
+            s.spawn(|| {
+                let mut value = shared.lock();
+                held.wait();
+                thread::sleep(std::time::Duration::from_millis(50));
+                *value = 1;
+                released.store(true, Ordering::Relaxed);
+            });
+            held.wait();
+            let mut value = shared.lock();
+            assert!(released.load(Ordering::Relaxed), "taken while held");
+            assert_eq!(*value, 1);
+            *value = 2;
+        });
+        assert_eq!(*shared.lock(), 2);
     }
 }

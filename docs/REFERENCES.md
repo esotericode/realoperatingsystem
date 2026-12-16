@@ -107,6 +107,28 @@ These references cover the [boot clock](DESIGN.md#clock) and [processor startup]
   mappings in [the current kernel](../kernel/memory/paging.rs).
   Use the [module response](https://github.com/limine-bootloader/limine-protocol/blob/877c2d4c50e170575f8b8e7fbf7b8fa89b1dc157/PROTOCOL.md#module-feature)
   to locate programs and preserve their storage through the handoff.
+- Limine 12.11.3's `smp.c` starts each CPU with INIT, a 10 ms stall and
+  two startup IPIs, then waits up to a second for it. Its trampoline's
+  `parking64` loop waits in MWAIT when CPUID.01H:ECX[3] reports MONITOR,
+  and otherwise spins with PAUSE. On release it loads the record's stack
+  and calls the entry with the record in RDI. With the x2APIC request
+  flag it enables x2APIC unless the DMAR table opts out. Without the flag
+  it returns firmware's x2APIC to xAPIC and stops if x2APIC is locked.
+- Intel SDM volume 3 covers the MP initialization protocol, the interrupt
+  command register in xAPIC and x2APIC modes and the delivery status bit.
+  It also notes that a software-disabled local APIC can still send IPIs.
+  RealOS never uses the destination shorthands.
+- Linux v6.18 `check_tsc_warp` in
+  [tsc_sync.c](https://github.com/torvalds/linux/blob/v6.18/arch/x86/kernel/tsc_sync.c)
+  has CPUs take turns under a lock comparing serialized TSC readings for
+  20 ms. RealOS's [clock agreement](DESIGN.md#clock-agreement) check
+  follows it.
+- QEMU 11.1.4's `query-cpu-model-expansion` reports `monitor` false for
+  `max` under KVM, so Limine's parked CPUs spin there. With eight such
+  CPUs on the 14-thread development laptop, b0044's calibration failed
+  until the CPUs were released early. The hardware report, which leaves
+  them parked, can still fail to calibrate there. Its TCG and KVM guests
+  now start in x2APIC mode. `-cpu max,-x2apic` keeps xAPIC.
 - Compare the [clock source and clock event roles](https://docs.kernel.org/timers/timekeeping.html)
   and the [x86 TSC synchronization discussion](https://docs.kernel.org/virt/kvm/x86/timekeeping.html#tsc-synchronization).
   Counter frequency and agreement across CPUs need separate checks.
@@ -151,7 +173,7 @@ These references cover the [boot clock](DESIGN.md#clock) and [processor startup]
   [native_stop_other_cpus](https://github.com/torvalds/linux/blob/v6.18/arch/x86/kernel/smp.c#L149-L242)
   sends a stop IPI, waits up to a second, then sends NMIs and waits 10 ms.
   RealOS's [crash reports](DESIGN.md#crash-reports) follow the election and
-  the one-second bound.
+  the one-second bound, but send NMIs at once.
 - The doorbell relies on sequentially consistent fences, as described for
   [`core::sync::atomic::fence`](https://doc.rust-lang.org/core/sync/atomic/fn.fence.html)
   and C++20 [atomics.fences]. A fence on each side orders a store before

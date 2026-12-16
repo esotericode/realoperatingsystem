@@ -1,7 +1,8 @@
 //! Own the address space after firmware discovery. See Intel SDM vol. 3
 //! (paging and TLB invalidation) and Limine's memory layout and PAT rules.
 use super::*;
-use crate::descriptors;
+use crate::descriptors::{self, Stack};
+use alloc::vec::Vec;
 use core::arch::{asm, x86_64::__cpuid};
 use limine::memory_map::EntryType;
 use realos::paging::{Kind, Root, Store};
@@ -10,6 +11,37 @@ const DEVICES: u64 = 0xffff_ffff_c000_0000;
 // The heap window sits 2 GiB below the kernel image, far above any direct
 // mapping of RAM. Mapping refuses to overlap existing entries regardless.
 const HEAP: u64 = 0xffff_ffff_0000_0000;
+// The 4 GiB below the heap hold one slot per other CPU, by CPU number,
+// with that CPU's stacks between unmapped guard pages. Slot 0 holds the
+// temporary mapping that releases CPUs from Limine, and nothing after.
+const CPUS: u64 = 0xffff_fffe_0000_0000;
+const SLOT: u64 = 256 * 1024;
+const SLOTS: usize = ((HEAP - CPUS) / SLOT) as usize;
+const RELEASE_PAGES: usize = (SLOT / PAGE) as usize - 1;
+// Other CPUs run the idle loop and short jobs. Threads will bring their
+// own stacks in v0.4. The IST stacks match the boot CPU's.
+const KERNEL_STACK: u64 = 64 * 1024;
+const IST_STACK: u64 = 32 * 1024;
+
+/// CPU `number`'s stacks in its slot, each after an unmapped guard page.
+fn cpu_stacks(number: usize) -> [Stack; 5] {
+    let mut at = CPUS + number as u64 * SLOT + PAGE;
+    descriptors::NAMES.map(|name| {
+        let size = if name == "Kernel" {
+            KERNEL_STACK
+        } else {
+            IST_STACK
+        };
+        let stack = Stack {
+            name,
+            bottom: at,
+            top: at + size,
+        };
+        at += size + PAGE;
+        stack
+    })
+}
+const _: () = assert!(PAGE + KERNEL_STACK + 4 * IST_STACK + 5 * PAGE < SLOT);
 // A quarter of free frames in whole MiB, from 1 MiB up to 64 MiB.
 const HEAP_UNIT: usize = (1 << 20) / PAGE as usize;
 const HEAP_MAX: usize = 64 * HEAP_UNIT;
@@ -67,7 +99,14 @@ fn sections() -> [(u64, u64, Kind); 5] {
     ]
 }
 
-fn check(root: &Root, s: &Tables<'_>) -> bool {
+// Mapped stack pages between unmapped guards.
+fn guarded(root: &Root, s: &Tables<'_>, stack: &Stack, page: impl Fn(u64) -> bool) -> bool {
+    root.matches(s, stack.bottom - PAGE, None)
+        && root.matches(s, stack.top, None)
+        && (stack.bottom..stack.top).step_by(PAGE as usize).all(page)
+}
+
+fn check(root: &Root, s: &Tables<'_>, cpus: usize) -> bool {
     let (base, phys) = boot::image();
     let good = |va, kind| {
         let pa = phys + (va - base);
@@ -81,13 +120,15 @@ fn check(root: &Root, s: &Tables<'_>) -> bool {
             return false;
         }
     }
-    descriptors::stacks().iter().all(|stack| {
-        root.matches(s, stack.bottom - PAGE, None)
-            && root.matches(s, stack.top, None)
-            && (stack.bottom..stack.top)
-                .step_by(PAGE as usize)
-                .all(|v| good(v, Kind::Data))
-    })
+    let frame = |v| {
+        root.translate(s, v)
+            .is_some_and(|pa| root.matches(s, v, Some((pa, Kind::Data))))
+    };
+    descriptors::stacks()
+        .iter()
+        .all(|stack| guarded(root, s, stack, |v| good(v, Kind::Data)))
+        && (1..=cpus).all(|n| cpu_stacks(n).iter().all(|st| guarded(root, s, st, frame)))
+        && (0..=RELEASE_PAGES as u64).all(|i| root.matches(s, CPUS + i * PAGE, None))
 }
 
 // Limine attributes for the selected framebuffer. Keep the actual pitch,
@@ -211,7 +252,7 @@ impl Memory {
             Kind::Device
         };
         direct(fb, len, cache)?;
-        if !check(&root, &s)
+        if !check(&root, &s, 0)
             || !root.matches(&s, self.base + fb, Some((fb, cache)))
             || old == root.address()
         {
@@ -241,34 +282,34 @@ impl Memory {
         Ok(())
     }
 
-    pub fn map_controllers(&mut self, io: u64, local: Option<u64>) -> Result<usize> {
-        if local == Some(io) {
-            return Err("APIC register pages overlap");
+    /// Map an APIC's register page uncached for the rest of the boot: the
+    /// I/O APIC at `index` 0, the local APIC at 1. Each is mapped once.
+    pub fn map_apic(&mut self, index: u64, page: u64) -> Result<usize> {
+        if index > 1 {
+            return Err("bad APIC page slot");
+        }
+        if !(0x100000..(1u64 << 36)).contains(&page) || !page.is_multiple_of(PAGE) {
+            return Err("bad APIC register address");
+        }
+        if boot::map().iter().any(|e| {
+            e.entry_type != EntryType::RESERVED
+                && e.base < page + PAGE
+                && e.base.saturating_add(e.length) > page
+        }) {
+            return Err("APIC page conflicts with boot memory");
         }
         let mut store = Tables {
             base: self.base,
             pool: &mut self.pool,
         };
         let root = self.root.as_mut().ok_or("missing kernel page tables")?;
-        for (index, page) in [Some(io), local].into_iter().flatten().enumerate() {
-            if !(0x100000..(1u64 << 36)).contains(&page) || !page.is_multiple_of(PAGE) {
-                return Err("bad APIC register address");
-            }
-            if boot::map().iter().any(|e| {
-                e.entry_type != EntryType::RESERVED
-                    && e.base < page + PAGE
-                    && e.base.saturating_add(e.length) > page
-            }) {
-                return Err("APIC page conflicts with boot memory");
-            }
-            let va = DEVICES + index as u64 * PAGE;
-            root.map(&mut store, va, page, PAGE, Kind::Device)?;
-            // SAFETY: CPU-local boot time mapping, IF clear. Publish before use.
-            unsafe {
-                asm!("invlpg [{}]",in(reg)va,options(nostack,preserves_flags));
-            }
-        }
-        Ok(DEVICES as usize)
+        let va = DEVICES + index * PAGE;
+        // Refuses a second mapping of either slot, so the two pages never
+        // alias each other.
+        root.map(&mut store, va, page, PAGE, Kind::Device)?;
+        // The entry was not present before, so no TLB flush is needed
+        // (SDM vol. 3, 4.10.4.3).
+        Ok(va as usize)
     }
 
     /// Map a device's register pages uncached for the rest of the boot.
@@ -349,6 +390,110 @@ impl Memory {
         Ok((HEAP, len))
     }
 
+    /// The kernel's page tables, for other CPUs to load.
+    pub fn root(&self) -> u64 {
+        self.root.as_ref().map_or(0, Root::address)
+    }
+
+    /// Map CPU `number`'s stacks from free frames for the rest of the
+    /// boot. The CPU may still arrive after the boot CPU stops waiting,
+    /// so they are never reclaimed.
+    pub fn map_cpu(&mut self, number: usize) -> Result<[Stack; 5]> {
+        if number != self.cpus + 1 || number >= SLOTS {
+            return Err("CPU outside the stack window");
+        }
+        let stacks = cpu_stacks(number);
+        let mut store = Tables {
+            base: self.base,
+            pool: &mut self.pool,
+        };
+        let root = self.root.as_mut().ok_or("missing kernel page tables")?;
+        for stack in &stacks {
+            for page in (stack.bottom..stack.top).step_by(PAGE as usize) {
+                // Each frame stays reserved for the whole boot.
+                let frame = store
+                    .pool
+                    .allocate()
+                    .ok_or("out of frames for CPU stacks")?;
+                root.map(&mut store, page, frame.address(), PAGE, Kind::Data)?;
+                self.stack_frames += 1;
+            }
+        }
+        // The entries were not present before, and no other CPU uses
+        // these tables yet, so no TLB needs flushing.
+        self.cpus = number;
+        Ok(stacks)
+    }
+
+    /// Lend `write` a writable alias of each 32-byte bootloader record at
+    /// `records`, which are direct-map addresses. Limine's MP entries need
+    /// one write each, but the direct map keeps loader memory read-only.
+    /// The aliases are removed before this returns. Only this CPU uses
+    /// the kernel's page tables meanwhile, so flushing its own TLB
+    /// retires them.
+    pub fn write_loader(&mut self, records: &[u64], write: impl FnOnce(&[u64])) -> Result<()> {
+        let mut pages = Vec::with_capacity(records.len());
+        for &record in records {
+            let pa = record
+                .checked_sub(self.base)
+                .ok_or("record outside direct map")?;
+            if pa % PAGE + 32 > PAGE {
+                return Err("record crosses a page");
+            }
+            pages.push(pa & !(PAGE - 1));
+        }
+        pages.sort_unstable();
+        pages.dedup();
+        if pages.len() > RELEASE_PAGES {
+            return Err("too many loader pages");
+        }
+        if !pages.iter().all(|&page| {
+            boot::map().iter().any(|e| {
+                e.entry_type == EntryType::BOOTLOADER_RECLAIMABLE
+                    && e.base <= page
+                    && page + PAGE <= e.base.saturating_add(e.length)
+            })
+        }) {
+            return Err("record outside loader memory");
+        }
+        let mut store = Tables {
+            base: self.base,
+            pool: &mut self.pool,
+        };
+        let root = self.root.as_mut().ok_or("missing kernel page tables")?;
+        let alias = |page: u64| CPUS + pages.binary_search(&page).unwrap_or(0) as u64 * PAGE;
+        let mut mapped = 0;
+        let outcome = pages.iter().try_for_each(|&page| {
+            root.map(&mut store, alias(page), page, PAGE, Kind::Data)?;
+            mapped += 1;
+            Ok(())
+        });
+        if outcome.is_ok() {
+            let aliases: Vec<u64> = records
+                .iter()
+                .map(|&record| {
+                    let pa = record - self.base;
+                    alias(pa & !(PAGE - 1)) + pa % PAGE
+                })
+                .collect();
+            write(&aliases);
+        }
+        // Remove whatever was mapped, even after a failure.
+        for &page in &pages[..mapped] {
+            root.unmap(&mut store, alias(page), PAGE)?;
+            // SAFETY: invalidate this CPU's translation of a removed page.
+            // No other CPU has loaded these tables yet.
+            unsafe { asm!("invlpg [{}]", in(reg) alias(page), options(nostack, preserves_flags)) };
+        }
+        outcome?;
+        let _ = writeln!(
+            Serial,
+            "[paging] {} loader pages written and unmapped",
+            pages.len()
+        );
+        Ok(())
+    }
+
     pub fn protection(&mut self, c: &mut Console) {
         let (cr0, cr3, _) = control();
         let root = self.root.as_ref().unwrap();
@@ -356,7 +501,11 @@ impl Memory {
             base: self.base,
             pool: &mut self.pool,
         };
-        if cr3 != root.address() || cr0 & (1 << 16) == 0 || !nx_enabled() || !check(root, &store) {
+        if cr3 != root.address()
+            || cr0 & (1 << 16) == 0
+            || !nx_enabled()
+            || !check(root, &store, self.cpus)
+        {
             c.text(Ink::Error, "Kernel protection check failed.\n");
             return;
         }
@@ -371,6 +520,13 @@ impl Memory {
                 "{:<15}{:>3} KiB    Both guards unmapped",
                 stack.name,
                 (stack.top - stack.bottom) / 1024
+            );
+        }
+        if self.cpus > 0 {
+            let _ = writeln!(
+                c,
+                "{:<15}{:>3} x 5 stacks    All guards unmapped",
+                "Other CPUs", self.cpus
             );
         }
         if let Some((start, len)) = self.heap {

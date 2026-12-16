@@ -71,6 +71,9 @@ impl<T, C: Cpu, const MASK: bool> Spin<T, C, MASK> {
     pub fn lock(&self) -> Guard<'_, T, C, MASK> {
         let enabled = MASK && C::mask();
         let me = C::id();
+        // Cpu is a safe trait. Even a faulty implementation must never
+        // exchange FREE for FREE and hand out two mutable guards.
+        assert_ne!(me, FREE, "reserved lock owner");
         while let Err(holder) = self.holder.compare_exchange(FREE, me, Acquire, Relaxed) {
             assert!(holder != me, "{} lock already held on this CPU", self.name);
             while self.holder.load(Relaxed) != FREE {
@@ -148,6 +151,22 @@ mod tests {
         fn id() -> u32 {
             ID.with(|id| *id)
         }
+    }
+
+    #[test]
+    #[should_panic(expected = "reserved lock owner")]
+    fn reserved_cpu_number_cannot_take_a_lock() {
+        struct Invalid;
+        impl Cpu for Invalid {
+            fn mask() -> bool {
+                false
+            }
+            fn restore(_: bool) {}
+            fn id() -> u32 {
+                FREE
+            }
+        }
+        drop(Lock::<_, Invalid>::new("test", 0).lock());
     }
 
     #[test]

@@ -22,8 +22,10 @@ including the input test.
 
 **v0.4 has begun.** The boot CPU runs [preemptible kernel threads](DESIGN.md#threads)
 with guarded stacks. The shell is one of them and blocks while it
-waits. `spin`, `threads` and `stop` start, list and stop busy threads,
-and a key press preempts them at once.
+waits. Threads share the CPU equally within a [stated bound](DESIGN.md#scheduling-policy),
+however often some of them wake, and a key press still preempts busy
+work at once. `spin`, `nap` and `park` start test threads, `threads`
+lists them and `stop` ends them, including in the middle of a wait.
 
 RealOS boots through UEFI and Limine. The shell,
 editor and drivers run on the boot CPU in the kernel. QEMU can save a
@@ -85,15 +87,22 @@ online CPU schedule threads, and move threads between them.
   threads on their CPU. Record the choice in the decision log.
 - Balance load: an idle CPU takes a ready thread from a busy one. A
   thread may run on only one CPU, and its saved registers must be
-  complete before another CPU loads them.
+  complete before another CPU loads them. A moved thread keeps its
+  virtual time's distance from the floor, so moving neither earns nor
+  loses credit.
+- Keep the [fairness guarantee](DESIGN.md#scheduling-policy) on each
+  CPU and state what balancing adds across CPUs. Update the decision log
+  if the policy changes.
 
 **Evidence.** The shell keeps responding while busy threads run on
 several CPUs. Every runnable thread makes progress, with more threads
-than CPUs. A thread with an active deadline moves to another CPU and
-still wakes on time. Stopping threads on other CPUs releases their
-stacks and memory. Repeat the typing check from the [single-CPU
-clock](#single-cpu-clock) while every CPU is busy. Idle CPUs still arm
-no timer. Run the [full suites](../AGENTS.md#verify-the-change).
+than CPUs. The fairness check passes with `nap` and `spin` threads
+spread over several CPUs: a thread that wakes often gets no more than
+its share anywhere. A thread with an active deadline moves to another
+CPU and still wakes on time. Stopping threads on other CPUs, including
+parked ones, releases their stacks and memory. Repeat the typing check
+from the [single-CPU clock](#single-cpu-clock) while every CPU is busy.
+Idle CPUs still arm no timer. Run the [full suites](../AGENTS.md#verify-the-change).
 
 ## v0.3.0 Time and multiple cores
 
@@ -110,8 +119,9 @@ no timer. Run the [full suites](../AGENTS.md#verify-the-change).
 
 5. **Threads.** Switch guarded kernel stacks, preempt a busy job, block
    and resume threads and distribute runnable work. Start on one CPU so
-   extra cores cannot hide starvation. Try `spin`, `threads` and `stop`.
-   Confirm the shell and workers all make progress and stopped threads
+   extra cores cannot hide starvation. Try `spin`, `nap`, `park`,
+   `threads` and `stop`. Confirm the shell and workers all make progress,
+   a thread that wakes often cannot starve busy ones and stopped threads
    release their resources. Test migration with active deadlines.
    [One CPU done in QEMU](#threads-on-one-cpu). [Every CPU](#next-task)
    is next.
@@ -362,16 +372,23 @@ Step 5a, done in QEMU. The boot CPU runs [preemptible kernel threads](DESIGN.md#
 each with a guarded 64 KiB stack in its own window. The shell is a
 thread on the boot stack, and its keyboard and deadline waits block it.
 An idle thread halts when nothing is ready, so the idle prompt still arms
-no timer. Woken threads run first, and busy ones take 10 ms turns. Locks
-hold off preemption. The thread that starts another owns it and may stop
-it, and a stopped thread gives back its memory and its stack slot.
+no timer. Threads share the CPU by virtual time in 10 ms turns. A woken
+thread gets at most half a slice of credit, enough for a key press to
+preempt busy work but not to take more than its share. Locks hold off
+preemption. The thread that starts another owns it and may stop it.
+A stop request ends the thread's waits, an exiting thread stops the
+threads it owns, and a stopped thread gives back its memory and its
+stack slot.
 
 Host tests check the scheduler against a model, including starvation,
-lost wakeups and release after exit. QEMU types, flies and runs `cpus test`
-beside two busy threads, stops them, and checks heap, frames and slot
-reuse on one CPU, eight CPUs and the PIC path. Crash tests overflow a
-thread stack and block while holding a lock. The Dell has not run threads
-yet.
+lost wakeups and release after exit. Simulations check the stated share
+bound against threads that wake every slice, the owner's fairness
+regression. QEMU types, flies and runs `cpus test` beside two busy
+threads, stops them, and checks heap, frames and slot reuse on one CPU,
+eight CPUs and the PIC path. It then checks that a napping thread and a
+busy one get similar CPU time and that `stop` ends a parked thread's
+wait. Crash tests overflow a thread stack and block while holding a
+lock. The Dell has not run threads yet.
 
 ### Read-only drives
 

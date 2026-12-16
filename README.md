@@ -7,8 +7,8 @@ run side by side and a crash in one leaves the others running.
 
 **Today** RealOS boots through UEFI to a text console. The shell can
 send work to each processor that passes its startup checks. On the boot
-CPU, the shell is one of several kernel threads that take turns, and a
-key press reaches it at once even while other threads are busy.
+CPU, the shell is one of several kernel threads that share it fairly,
+and a key press reaches it at once even while other threads are busy.
 Write a note, type `sky` to see the mountain observatory or try `flight`
 to fly through the stars. The shell and editor still run inside the kernel.
 
@@ -17,11 +17,13 @@ tests passed on the Latitude 5520, including the input test. See the
 [hardware record](docs/DESIGN.md#hardware-record) for this run and
 earlier USB boot, editing, restart and shutdown results.
 
-**New in `v0.2.1-b0058`.** The boot CPU runs [preemptible
-threads](docs/DESIGN.md#threads). Type `spin 2` to start two busy
-threads, then `threads` to watch them take turns while you type or fly.
-`stop all` ends them and returns their memory. See [the Dell
-check](docs/ROADMAP.md#dell-hardware-test) for this build.
+**New since `v0.2.1-b0058`.** The boot CPU's [preemptible
+threads](docs/DESIGN.md#threads) now share it [fairly](docs/DESIGN.md#scheduling-policy),
+even when one wakes every few milliseconds. Type `spin 1` and `nap 1`, then `threads`
+a few times: the busy thread and the napping one gain about the same
+CPU time. `park 1` starts a thread that waits until stopped. `stop all`
+ends them, interrupting any wait, and returns their memory. See [the
+Dell check](docs/ROADMAP.md#dell-hardware-test) for this build.
 
 **Hardware self-test.** Run `selftest` from the normal shell for a
 [hardware report](docs/DESIGN.md#hardware-self-test) you can capture in
@@ -76,7 +78,8 @@ To watch several processors, run `REALOS_CPUS=4 make run`, then type
 
 To watch threads take turns, type `spin 2`, then `threads` a few times.
 Each busy thread's work and CPU time grow while you type. Try `flight`
-too. Type `stop all` to end them.
+too. Add `nap 1`, a thread that sleeps briefly every 10 ms, and its CPU
+time keeps pace with the busy ones. Type `stop all` to end them.
 
 To keep notes between runs, use `make disk-run` instead. The first time,
 type `format` and press Y to prepare the empty disk. See
@@ -108,7 +111,9 @@ type `format` and press Y to prepare the empty disk. See
 | `memory` | Compare boot-time ranges, free 4 KiB frames, allocator overhead, kernel heap use and the frames behind CPU and thread stacks. |
 | `threads` | List every thread: its CPU, state, CPU time, how often it ran and was preempted, and its name. |
 | `spin 2` | Start busy threads that the shell owns. Each counts passes over its own 4 KiB buffer as work. Omit the count for one. |
-| `stop 3` | Stop a thread the shell started and wait until it releases its memory. `stop all` stops all of them. |
+| `nap 2` | Start threads that work for 9 ms, then sleep for 1 ms, over and over. They get the same share of the CPU as busy threads. |
+| `park 2` | Start threads that hold 4 KiB and wait with no deadline until stopped. |
+| `stop 3` | Stop a thread the shell started, ending any wait it is in, and wait until it releases its memory. `stop all` stops all of them. |
 | `stress 256` | Write and check two patterns across 1 MiB of scratch RAM, then release it. Use 1–256 pages or omit the count for 64. |
 | `memmap 2` | Inspect the second page of physical address ranges. Start with `memmap`. |
 | `display` | Inspect the framebuffer, color shifts and text cell size. |
@@ -292,7 +297,7 @@ make -j1 check smoke crash-test usb-test
 | `make usb-test` | Test the report and normal shell with eight virtual CPUs, all online in the shell, the PIC shell with one, polled input with HPET and PIT removed, and the report with neither timer nor keyboard. Run `selftest` with a simulated Space press in both shells. Check that `flight` advances without input and that the normal shell arms no timer while idle. Repeat the thread check in both shells. |
 | `make test` | Run processor, clock, wake timer, wait, lock, scheduler, crash election, job mailbox, ACPI, frame allocator, heap, paging, keyboard, path, file, editor, PCI, NVMe, partition table and disk format tests on the host. |
 | `make check` | Run those tests, Rust formatting checks and Clippy on host and kernel code. |
-| `make smoke` | Exercise the shell, hardware probes, files and directories, including a note larger than 4 KiB, through QEMU keyboard events, screen captures and the serial log. Compare elapsed time to the host on HPET and PIT boots. Check that an idle prompt arms no timer, boot without a PIT and try the TSC deadline under KVM when `/dev/kvm` is available. Bring two, four and eight CPUs online, one guest in xAPIC mode and eight CPUs under KVM when available, and run `cpus test` on each. Run `selftest` on two CPUs and under KVM when available. Run two busy threads beside the shell, type, fly and stop them, then check that their memory and stack slots return. Pass `cpus test` on two CPUs while threads spin. Test the calendar clock around leap-day midnight. Restart the guest four times in two machines and check each fresh session. Power off q35 and i440fx guests from firmware ACPI mode and from legacy mode. Then run the cold-boot test on a disposable NVMe disk in separate QEMU processes. It covers failed writes, damaged saves and disks RealOS must leave alone. Finally, list the partitions of four read-only drives beside a data disk and check that none changed. |
+| `make smoke` | Exercise the shell, hardware probes, files and directories, including a note larger than 4 KiB, through QEMU keyboard events, screen captures and the serial log. Compare elapsed time to the host on HPET and PIT boots. Check that an idle prompt arms no timer, boot without a PIT and try the TSC deadline under KVM when `/dev/kvm` is available. Bring two, four and eight CPUs online, one guest in xAPIC mode and eight CPUs under KVM when available, and run `cpus test` on each. Run `selftest` on two CPUs and under KVM when available. Run two busy threads beside the shell, type, fly and stop them, then check that their memory and stack slots return. Check that a busy thread and one that naps every slice get similar CPU time, and that `stop` ends a parked thread's wait. Pass `cpus test` on two CPUs while threads spin. Test the calendar clock around leap-day midnight. Restart the guest four times in two machines and check each fresh session. Power off q35 and i440fx guests from firmware ACPI mode and from legacy mode. Then run the cold-boot test on a disposable NVMe disk in separate QEMU processes. It covers failed writes, damaged saves and disks RealOS must leave alone. Finally, list the partitions of four read-only drives beside a data disk and check that none changed. |
 | `make crash-test` | Check 23 failure cases in disposable VMs, including a missing TSC, unavailable calibration, a silent local timer, a PIC shell without a PIT, kernel and thread stack overflows, a thread that sleeps holding a lock, a double fault and a second failure after a report. Four-CPU cases fail on the boot CPU and on another CPU, stop the others by NMI and report a CPU that ignores it. Four more guests check how `cpus test` and `selftest` report damaged blocks, missing clock samples, skewed clocks and partial CPU startup. Requires GNU addr2line, nm and readelf. |
 
 The ordinary image requests 1280×720. `RESOLUTION` changes this request
@@ -346,8 +351,9 @@ REALOS_USB=1 REALOS_IMAGE=target/RealOS-v0.2.1-b0053.raw scripts/qemu -serial st
   for a key. The PIT ticks only on the legacy PIC path.
 - `kernel/threads.rs` runs kernel threads on the boot CPU, each with its
   own guarded stack, and switches between them on timer and keyboard
-  interrupts. `src/sched.rs` decides which thread runs next and when the
-  timer must fire. See [threads](docs/DESIGN.md#threads).
+  interrupts. `src/sched.rs` decides which thread runs next, giving each
+  an equal share by the CPU time it has used, and when the timer must
+  fire. See [threads](docs/DESIGN.md#threads).
 - `src/lock.rs` provides the spinlocks that guard the heap, serial output,
   run queues and device port pairs. Holding one keeps the thread on its CPU. `src/stop.rs` elects one CPU to report a crash
   and bounds its wait for the others. See [sharing](docs/DESIGN.md#sharing).

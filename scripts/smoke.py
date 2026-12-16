@@ -351,10 +351,49 @@ def thread_stacks(vm):
     return free, re.findall(r"Thread stacks +\d+ slots, \d+ frames", text)[-1]
 
 
+def started(vm, command):
+    """Start threads with a shell command and return their IDs."""
+    offset = len(vm.log())
+    vm.command(command, " with stop ")
+    found = re.search(r"Started \w+ threads? (\d+)(?: to (\d+))?\.", vm.log()[offset:])
+    first, last = int(found[1]), int(found[2] or found[1])
+    return list(range(first, last + 1))
+
+
+def fairness(vm):
+    """A thread that wakes every slice gets no more CPU time than a busy
+    one. A policy that ran each woken thread first for a full slice would
+    give the napping thread nine tenths. A parked thread's wait ends when
+    it is stopped."""
+    heap = heap_used(vm)
+    [busy] = started(vm, "spin 1")
+    [napper] = started(vm, "nap 1")
+    before = thread_table(vm)
+    offset = len(vm.log())
+    vm.type_fast("echo typed beside a napping thread\n")
+    vm.until("\ntyped beside a napping thread\n", offset)
+    time.sleep(3)
+    after = thread_table(vm)
+    assert after[napper]["name"] == "nap" and after[busy]["name"] == "spin", after
+    spin, nap = (after[n]["time"] - before[n]["time"] for n in (busy, napper))
+    assert after[napper]["work"] > before[napper]["work"], (before, after)
+    assert min(spin, nap) >= .5 * max(spin, nap), f"spin {spin} s, nap {nap} s"
+    vm.command("stop all", "Stopped 2 threads.")
+    [parked] = started(vm, "park 1")
+    assert thread_table(vm)[parked]["state"] == "waiting"
+    # A wait that ignored the request would end only after the shell gave
+    # up on it, reporting that the thread has not stopped yet.
+    vm.command(f"stop {parked}", "Stopped 1 thread.")
+    assert parked not in thread_table(vm)
+    assert heap_used(vm) == heap, "a stopped thread kept heap memory"
+    return spin, nap
+
+
 def threads(vm, wake="Local APIC one-shot"):
     """Busy threads share the boot CPU with the shell, which keeps every key.
     Each runnable thread progresses, a sleeping thread wakes on time, and a
-    stopped thread gives back its heap memory and its stack slot."""
+    stopped thread gives back its heap memory and its stack slot. A thread
+    that wakes often shares the CPU fairly, and a stop ends a wait."""
     rows = thread_table(vm)
     assert [(r["name"], r["state"], r["cpu"]) for r in rows.values()] == [
         ("shell", "running", 0), ("idle", "idle", 0)], rows
@@ -364,6 +403,7 @@ def threads(vm, wake="Local APIC one-shot"):
     vm.command("stop 999999", "No such thread.")
     vm.command("stop all", "No threads to stop.")
     vm.command("spin 0", "Try spin or spin N")
+    vm.command("nap 129", "Try nap or nap N, with N from 1 to 128.")
     heap = heap_used(vm)
     offset = len(vm.log())
     vm.command("spin 2", "Stop them with stop all.")
@@ -398,10 +438,13 @@ def threads(vm, wake="Local APIC one-shot"):
     vm.command("stop all", "Stopped 2 threads.")
     assert thread_stacks(vm) == (free, stacks), "thread stacks were not reused"
     assert heap_used(vm) == heap
+    spin, nap = fairness(vm)
     if wake:
         idle_without_timer(vm, wake)
     print(f"Threads passed: typing, flight and progress with 2 busy threads, "
-          f"stop, release and reuse ({stacks})", flush=True)
+          f"stop, release and reuse ({stacks}). In 3 s a busy thread got "
+          f"{spin:.2f} s and a napping thread {nap:.2f} s. A parked thread "
+          f"stopped at once", flush=True)
 
 
 def protections(vm):

@@ -202,7 +202,7 @@ pub fn byte(until: Option<Instant>) -> Option<u8> {
 // Also whether the thread slept. A thread on another CPU could not see
 // IRQ1's wakeup, so only the shell on the boot CPU reads.
 fn wait_byte(until: Option<Instant>) -> (Option<u8>, bool) {
-    threads::wait(until, || {
+    let (end, slept) = threads::wait(until, || {
         if let Some(me) = threads::current() {
             READER.listen(me as u32);
         }
@@ -211,7 +211,8 @@ fn wait_byte(until: Option<Instant>) -> (Option<u8>, bool) {
             READER.quiet();
         }
         byte
-    })
+    });
+    (end.ready(), slept)
 }
 
 // CMOS RAM index and data ports. Index bit 7 masks NMI on PCs and the

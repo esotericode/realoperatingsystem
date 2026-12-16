@@ -812,22 +812,29 @@ test include locked x2APIC, a CPU that never arrives and a failed timer.
 [kernel/threads.rs](../kernel/threads.rs) runs preemptible kernel
 threads on the boot CPU. This is the first half of [step 5](ROADMAP.md#next-task).
 Other CPUs still take jobs from their mailboxes until they get run
-queues of their own. The shell is a thread. `spin` starts busy threads
-for testing, `threads` lists every thread and `stop` ends one.
+queues of their own. The shell is a thread. Three test commands start
+threads: `spin` busy ones, `nap` ones that sleep briefly every slice and
+`park` ones that wait until stopped. `threads` lists every thread and
+`stop` ends one. This table comes from QEMU about two seconds after
+`spin 2`, `nap 2` and `park 1`:
 
 ```
-Threads      4 of 128 slots    slice 10 ms
+Threads      7 of 128 slots    slice 10 ms
  ID  CPU  State     CPU time    Runs  Preempted        Work  Name
-  1    0  running      0.039 s     133          0              shell
-  2    0  idle         1.238 s      45          0              idle
-  3    0  ready        0.814 s      98         98      115083  spin
-  4    0  ready        0.858 s      97         97      114178  spin
+  1    0  running      0.031 s     162          0              shell
+  2    0  idle         0.429 s      29          0              idle
+  3    0  ready        1.524 s     186        186      191888  spin
+  4    0  ready        1.523 s     186        186      192148  spin
+  5    0  ready        1.432 s     201         35      183819  nap
+  6    0  ready        1.443 s     196         28      186690  nap
+  7    0  waiting      0.000 s       1          0              park
 ```
 
 `Runs` counts switches to a thread and `Preempted` counts how often its
-slice ran out while others waited. A spin thread's `Work` counts passes
-over its own 4 KiB buffer. `waiting` means blocked without a deadline
-and `sleeping` blocked with one.
+turn ended while others waited. `Work` counts passes over the thread's
+own 4 KiB buffer. `waiting` means blocked without a deadline and
+`sleeping` blocked with one. The idle thread's time includes the
+moments before the test threads started.
 
 ### Table and stacks
 
@@ -862,33 +869,109 @@ number and the address of the entry code, which unmasks interrupts and
 calls the thread's function. A thread cannot free the stack it runs on,
 so the next thread releases an exited one right after the switch.
 
-### Policy
+### Scheduling policy
 
 Each CPU that schedules owns a `Core` from [src/sched.rs](../src/sched.rs),
-behind its `IrqLock`. It holds each thread's state, a queue of ready
-threads and deadlines. Plain logic with fixed arrays keeps it testable
-on the host.
+behind its `IrqLock`. It holds each thread's state, virtual time and
+deadline. The kernel tells it about wakeups, blocks, deadlines and the
+clock, and it answers which thread runs and when the timer must fire.
+Plain logic with fixed arrays keeps it testable on the host. The owner
+approved this policy as an interim one: running woken interactive
+threads first, and 10 ms slices. Neither value is a performance target.
+See the [decision log](ARCHITECTURE.md#decision-log).
 
-- A woken thread goes to the front of the queue, and the CPU switches to
-  it on the way out of the interrupt or call that woke it. A key press
-  therefore preempts busy work at once.
-- A thread whose slice ends goes to the back. Every ready thread runs
-  within one slice for each thread ahead of it.
-- The slice is 10 ms, the PIT period on the PIC path, so both paths share
-  one granularity. It bounds fairness between busy threads, not input
-  latency. No measurement set it.
-- The idle thread runs only when nothing else is ready. It announces
-  itself on the CPU's doorbell, checks the queue and halts.
-- The timer is armed only for the earliest deadline, or for the end of a
-  slice while another thread waits. One busy thread runs without timer
-  interrupts, and an idle prompt still arms none.
-- A wakeup for a thread that is running or ready leaves a permit, and
-  its next block returns at once. Every wait rechecks, so a spare wakeup
-  is harmless and none is lost.
+- **Equal shares.** A thread's virtual time is the CPU time it has used
+  on this CPU. The CPU runs the ready thread with the least, first come
+  first served among equals. A turn lasts until the thread blocks, or
+  for one slice while another thread is ready. The CPU then chooses
+  again, and the running thread keeps the CPU if it still has the least.
+- **Joining and waking.** The CPU tracks a floor, the least virtual time
+  among its runnable threads. A new thread starts at the floor. A woken
+  thread keeps its virtual time but is raised to at least the floor less
+  half a slice. Sleeping therefore earns at most half a slice of credit,
+  and waking often cannot buy more than an equal share.
+- **Wakeups preempt.** A woken thread whose virtual time is below the
+  running thread's runs at once, on the way out of the interrupt or call
+  that woke it. A thread that runs briefly between long sleeps, like the
+  shell waiting for keys, trails every busy thread. A key press therefore
+  preempts busy work at once. A thread that has used as much as the busy
+  ones waits for its turn instead.
+- **Slice.** 10 ms is the PIT period on the PIC path, so both paths
+  share one granularity. `Core::start` takes it as a parameter, and the
+  kernel passes `SLICE`. Nothing else depends on the value. It bounds
+  fairness between busy threads, not input latency. No measurement set
+  it.
+- **Idle.** The idle thread runs only when nothing else is ready. It
+  announces itself on the CPU's doorbell, checks for ready threads and
+  halts.
+- **Timer.** The timer is armed only for the earliest deadline, or for
+  the end of a turn while another thread waits. One busy thread runs
+  without timer interrupts, and an idle prompt still arms none.
+- **No lost wakeups.** A wakeup for a thread that is running or ready
+  leaves a permit, and its next block returns at once. Every wait
+  rechecks, so a spare wakeup is harmless and none is lost.
 
-A thread that wakes often can take most of the CPU. Others still run
-whenever it sleeps. Weighting by recent CPU time can wait until programs
-can create such load.
+The scheduler guarantees this much. Let *S* be the slice and *D* the
+longest delay in ending a turn, from timer latency or a held lock. While
+a thread stays runnable, no other thread on the same CPU gains more than
+3*S* + 2*D* of CPU time on it, over any interval. With *n* threads
+running on that CPU during the interval, the runnable thread therefore
+receives at least 1/*n* of the interval's CPU time, less 3*S* + 2*D*.
+With 10 ms slices that is 30 ms plus twice the delay, however often
+other threads wake. On the PIC path the timer fires only on the PIT's
+10 ms tick, so *D* reaches 10 ms there.
+
+The argument rests on two bounds that the host tests check after every
+operation. No runnable thread's virtual time trails the floor by more
+than half a slice. While another thread is ready, none gets ahead of the
+floor by more than a slice and *D*. Between two moments, a thread that
+stayed runnable gained exactly as much CPU time as virtual time. Any
+other thread gained at most its own gain in virtual time, because a raise
+adds virtual time without CPU time. Applying both bounds at each end
+gives 1.5*S* + *D* twice.
+
+What the scheduler does not promise:
+
+- **Other CPUs.** The guarantee holds per CPU. No thread runs elsewhere
+  yet. Step 5b must balance load before fairness across CPUs means
+  anything.
+- **Priorities.** Every thread is equal. The shell runs first only
+  because it uses little CPU time.
+- **Latency.** A woken thread runs at once only when it trails the
+  running thread. Otherwise it waits behind threads with less virtual
+  time, which the share bound also limits.
+- **Starvation by locks or interrupts.** Holding a lock or masking
+  interrupts delays a switch. Today's locks are short, and *D* covers
+  them.
+
+#### Room to grow
+
+The owner wants the scheduler to balance responsiveness, fairness,
+throughput and power efficiency in the long run. The interface between
+`Core` and the kernel is a set of events: admit, wake, block, arm,
+expire, exit, pick and the timer request. Future policy should change
+how `Core` answers those events, not the stack switching or wait code.
+Each item below is an expected direction, not a commitment. Each fits
+the same events.
+
+- **Weights.** Charging each turn's time scaled by a weight gives
+  priorities and proportional shares. The share bound then holds for
+  weighted time.
+- **Responsiveness.** The wake credit can depend on the thread, such as
+  a larger one for input handlers. Bounding the credit keeps the share
+  bound.
+- **Several CPUs.** Each CPU keeps its own `Core` and floor. A thread
+  that moves keeps its distance from the floor, so moving neither earns
+  nor loses credit. Balancing chooses which threads move.
+- **Throughput.** Longer slices for batch work mean fewer switches. The
+  slice is already a parameter.
+- **Power.** Timer interrupts are needed only for deadlines and for
+  turns that compete for the CPU. Later steps can coalesce nearby
+  deadlines, choose idle states by the next deadline and pack work onto
+  fewer CPUs.
+- **Scale.** Choosing a thread scans 128 slots under the CPU's lock. A
+  tree or heap keyed by virtual time can replace the scan without
+  changing the interface.
 
 ### Preemption and locks
 
@@ -903,18 +986,43 @@ acknowledges the interrupt first, then switches on exit if no lock is
 held. Otherwise the last release switches. A thread that blocks while
 holding a lock panics, and `make crash-test` checks that report.
 
-### Ownership and stopping
+### Ownership, stopping and cancellation
 
 The thread that calls `spawn` owns the new thread. Only the owner may
 stop it. The shell and idle threads have no owner and cannot be stopped.
-Stopping is cooperative. `stop` sets a request naming the thread's ID
-and wakes it. The thread sees the request at its next check, returns,
-and Rust drops everything it held. The owner waits on the slot's
-doorbell until the slot is released, then reports. It waits at most one
-second, so a thread that never checks cannot hang the shell. A spin
-thread checks after every pass. A wait does not end early for a stop
-request yet. Ending one by force needs a boundary where no kernel state
-is half-changed, which protected programs provide at the user boundary.
+The owner approved cooperative cancellation for kernel threads.
+
+- **Stopping.** `stop` sets a request naming the thread's ID and wakes
+  it. The thread sees the request at its next check, returns, and Rust
+  drops everything it held. The owner waits on the slot's doorbell until
+  the slot is released, then reports. It waits at most one second, so a
+  thread that never checks cannot hang the shell. A spin thread checks
+  after every pass.
+- **Blocked threads.** A wait ends with `Wait::Stopped` when its thread
+  is asked to stop. The wakeup that delivers the request leaves a permit
+  if the thread has not blocked yet, so the request cannot be missed.
+  Every later wait by that thread also ends at once, so cleanup cannot
+  block forever. A `park` thread waits with no deadline, and `stop` ends
+  that wait. Cleanup that must wait, such as for a disk write to finish,
+  will need a wait that ignores the request. None exists yet, because no
+  thread needs one.
+- **Owner exit.** A thread that exits asks every thread it owns to stop.
+  Its own owner, or the system if it has none, becomes their owner and
+  can stop or wait for them again. The exiting thread does not wait for
+  them, so its exit cannot hang. Today only the shell starts threads,
+  and it never exits, so no test reaches this path yet.
+- **Forced termination.** Protected programs cannot be trusted to
+  check for a request. Stopping one will reuse this mechanism at the
+  user boundary, where a thread holds no lock and no kernel state is
+  half-changed. The kernel sets the request on each of the program's
+  threads and interrupts any running user code, by IPI on another CPU.
+  A thread in user mode exits when it next enters the kernel instead of
+  returning. A thread in a system call has its wait end with
+  `Wait::Stopped`, returns to the boundary and exits there. The program's
+  address space, handles and mappings are released after its last thread,
+  as [handles and object lifetimes](ARCHITECTURE.md#handles-and-object-lifetimes)
+  require. Kernel threads stay cooperative, because they may hold locks
+  and shared state that only their own code can put right.
 
 ### Still to do
 
@@ -922,18 +1030,31 @@ Step 5b gives other CPUs run queues and removes the job mailbox. A
 wakeup for a thread on another CPU already rings that CPU's doorbell and
 sends the wake IPI, but no thread lives elsewhere yet. Moving a thread
 with an active deadline needs the [clock agreement](#clock-agreement)
-policy decided first. When user mode arrives, each switch must also point
-the TSS at the next thread's stack.
+policy decided first. Moving one between CPUs must keep its distance
+from the floor. When user mode arrives, each switch must also point the
+TSS at the next thread's stack.
 
 ### Evidence
 
-Host tests drive `Core` through each rule above. A random test compares
-120,000 operations with an independent model. It checks that each thread
-is in exactly one place, that the timer is armed exactly when needed and
-that every ready thread runs within one pass. Eight deliberate bugs each
-fail a test, including a woken thread queued at the back, an ignored
-permit and an exited thread that is never released. A lock test checks
-that preemption stays disabled from before the spin until after release.
+Host tests drive `Core` through each rule above. Three simulations run a
+CPU with busy threads, threads that sleep briefly every slice and a
+thread woken by outside events. They check the share bound over every
+pair of 50 ms checkpoints: with 10 ms slices, with timer interrupts
+0.5 ms late and with 3 ms slices. Each event-woken thread runs the
+moment it wakes. A random test compares 120,000 operations with an
+independent model. After each one it checks the following:
+
+- every thread is in exactly one place
+- the timer is armed exactly when needed
+- the chosen thread has the least virtual time
+- both bounds on virtual time hold
+
+Without new wakeups every ready thread then runs. Nine deliberate policy
+bugs each fail a test. These include no wake credit, unlimited credit
+and a pick that ignores virtual time. The previous policy, which ran
+every woken thread first for a full slice, fails all three simulations.
+A lock test checks that preemption stays disabled from before the spin
+until after release.
 
 `make smoke` lists the shell and idle threads, then runs two spin threads.
 Typed input arrives intact with no overflow. `flight` animates without
@@ -941,10 +1062,17 @@ input, so a sleeping thread wakes on time between slices. Both spin
 threads gain work, CPU time and preemptions. `selftest` refuses to run.
 `stop` refuses system threads, unknown IDs and IDs already stopped.
 After `stop all` the heap returns to its earlier use. A second round
-reuses the same stack slots, and the free frame count is unchanged. The
-idle prompt then arms no timer. With two CPUs, `cpus test` passes while
-both threads spin. `make usb-test` repeats the thread check from the USB
-image on eight CPUs and on the PIC path, where the PIT ends slices.
+reuses the same stack slots, and the free frame count is unchanged.
+
+The fairness check then runs `spin 1` and `nap 1` for three seconds and
+requires the smaller share to be at least half the larger one. In QEMU
+the busy thread got 1.88 s and the napping thread 1.85 s. The same check
+against an image built with the previous policy measured 0.39 s and
+3.34 s, so it would have caught that policy. A `park` thread then shows
+as waiting, and `stop` ends its wait and releases its memory. The idle
+prompt then arms no timer. With two CPUs, `cpus test` passes while both
+threads spin. `make usb-test` repeats the thread checks from the USB
+image on eight CPUs and on the PIC path, where the PIT ends turns.
 `make crash-test` overflows a thread stack and blocks while holding a
 lock. Both reports name the fault thread. Threads have not run on the
 Dell yet.

@@ -157,7 +157,7 @@ fn command(
                 ("memmap", "Inspect ranges. Try stress to test RAM"),
                 ("selftest", "Check processors, timers, memory and idle wake"),
                 ("protect", "Check page permissions and stack guards"),
-                ("threads", "List threads. Try spin N and stop ID"),
+                ("threads", "List threads. Try spin N, nap N, park N, stop"),
                 ("dmesg", "Boot log. Try acpi for interrupt routes"),
                 ("keytest", "Inspect keyboard events. Esc returns."),
                 ("date", "Date and time from the firmware clock"),
@@ -264,7 +264,7 @@ fn command(
         },
         "memory" => diagnostics::memory(c, memory),
         "threads" => threads::report(c),
-        "spin" => spin(c, memory, args),
+        "spin" | "nap" | "park" => start(c, memory, cmd, args),
         "stop" => stop(c, args),
         "protect" => memory.protection(c),
         "stress" => memory.stress(c, args),
@@ -319,13 +319,22 @@ fn command(
 }
 
 /// Start busy threads that the shell owns.
-fn spin(c: &mut Console, memory: &mut memory::Memory, args: &str) {
+fn start(c: &mut Console, memory: &mut memory::Memory, name: &str, args: &str) {
+    let (kind, body): (_, threads::Body) = match name {
+        "nap" => (threads::Kind::Nap, threads::nap),
+        "park" => (threads::Kind::Park, threads::park),
+        _ => (threads::Kind::Spin, threads::spin),
+    };
     let count = match args {
         "" => 1,
         n => match n.parse::<usize>() {
             Ok(n @ 1..=threads::MAX) => n,
             _ => {
-                let _ = writeln!(c, "Try spin or spin N, with N from 1 to {}.", threads::MAX);
+                let _ = writeln!(
+                    c,
+                    "Try {name} or {name} N, with N from 1 to {}.",
+                    threads::MAX
+                );
                 return;
             }
         },
@@ -334,7 +343,7 @@ fn spin(c: &mut Console, memory: &mut memory::Memory, args: &str) {
     let mut error = None;
     for _ in 0..count {
         let seed = clock::now().nanos();
-        match threads::spawn(memory, threads::Kind::Spin, threads::spin, seed) {
+        match threads::spawn(memory, kind, body, seed) {
             Ok(id) => started.push(id),
             Err(e) => {
                 error = Some(e);
@@ -345,12 +354,12 @@ fn spin(c: &mut Console, memory: &mut memory::Memory, args: &str) {
     match started.as_slice() {
         [] => {}
         [id] => {
-            let _ = writeln!(c, "Started spin thread {id}. Stop it with stop {id}.");
+            let _ = writeln!(c, "Started {name} thread {id}. Stop it with stop {id}.");
         }
         [first, .., last] => {
             let _ = writeln!(
                 c,
-                "Started spin threads {first} to {last}. Stop them with stop all."
+                "Started {name} threads {first} to {last}. Stop them with stop all."
             );
         }
     }

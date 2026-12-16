@@ -6,17 +6,21 @@
 //! of the threads it runs. Today only the boot CPU schedules threads.
 //! The other CPUs still take jobs through their mailboxes.
 //!
-//! A thread runs until it blocks, exits or is preempted. The local timer,
-//! or the PIT on the PIC path, ends a slice when another thread is ready.
-//! An interrupt that wakes a thread switches to it on the way out. A
-//! thread holding a lock is never switched out: every lock disables
-//! preemption, and a switch requested meanwhile waits for the release.
+//! A thread runs until it blocks, exits or is preempted. The Core decides
+//! which thread runs and when a turn ends. This module switches stacks and
+//! programs the timer it asks for: the local timer, or the PIT's tick on
+//! the PIC path. An interrupt that wakes a thread switches to it on the
+//! way out. A thread holding a lock is never switched out: every lock
+//! disables preemption, and a switch requested meanwhile waits for the
+//! release.
 //!
 //! The spawning thread owns a thread and may stop it. Stopping is
-//! cooperative. The thread sees the request, returns and drops whatever
-//! it held. Its slot and stack are then free for the next thread. The
-//! stack stays mapped for reuse, because unmapping it would need a TLB
-//! shootdown on every CPU.
+//! cooperative. The request wakes the thread and ends any wait it is in,
+//! and every later wait, with `Wait::Stopped`. The thread returns and
+//! drops whatever it held. Its slot and stack are then free for the next
+//! thread. The stack stays mapped for reuse, because unmapping it would
+//! need a TLB shootdown on every CPU. A thread that exits asks every thread
+//! it owns to stop and hands them to its own owner.
 use crate::{
     apic, clock,
     console::{Console, Ink},
@@ -44,7 +48,9 @@ use realos::{
 /// Thread slots. The shell, each scheduling CPU's idle thread and every
 /// worker take one.
 pub const MAX: usize = 128;
-/// How long `stop` waits for a thread to finish.
+/// How long `stop` waits for a thread to finish. A thread that checks for
+/// requests between short steps stops within one step. A longer wait means
+/// it ignores the request, and the shell reports that.
 const STOP_WAIT: Duration = Duration::from_secs(1);
 
 /// What a thread runs. It gets the argument given to `spawn`.
@@ -57,6 +63,8 @@ pub enum Kind {
     Shell,
     Idle,
     Spin,
+    Nap,
+    Park,
     #[cfg(feature = "fault-tests")]
     Fault,
 }
@@ -67,8 +75,10 @@ impl Kind {
             1 => Kind::Shell,
             2 => Kind::Idle,
             3 => Kind::Spin,
+            4 => Kind::Nap,
+            5 => Kind::Park,
             #[cfg(feature = "fault-tests")]
-            4 => Kind::Fault,
+            6 => Kind::Fault,
             _ => Kind::Free,
         }
     }
@@ -78,6 +88,8 @@ impl Kind {
             Kind::Shell => "shell",
             Kind::Idle => "idle",
             Kind::Spin => "spin",
+            Kind::Nap => "nap",
+            Kind::Park => "park",
             #[cfg(feature = "fault-tests")]
             Kind::Fault => "fault",
         }
@@ -90,7 +102,8 @@ pub struct Thread {
     // nonzero and never reused, so an old id cannot name a new thread.
     kind: AtomicU8,
     id: AtomicU64,
-    // The id of the thread that may stop it. Zero for system threads.
+    // The id of the thread that may stop it. Zero for system threads. When
+    // the owner exits, its owner takes over.
     owner: AtomicU64,
     // The CPU whose Core holds its state.
     cpu: AtomicU32,
@@ -240,7 +253,7 @@ pub fn start(memory: &mut Memory) {
     publish(idle);
     let now = clock::now();
     cpu.sched.switched.store(now.nanos(), Relaxed);
-    cpu.sched.core.lock().start(shell, idle, now);
+    cpu.sched.core.lock().start(shell, idle, now, SLICE);
     cpu.thread.store(shell as u32, Relaxed);
     cpu.sched.started.store(true, Release);
     let _ = writeln!(
@@ -321,9 +334,10 @@ pub fn spawn(memory: &mut Memory, kind: Kind, body: Body, arg: u64) -> Result<u6
         return Err(e);
     }
     let id = publish(slot);
+    let now = clock::now();
     let mut core = cpu.sched.core.lock();
-    assert!(core.admit(slot), "thread slot still owned");
-    program(&core, clock::now());
+    assert!(core.admit(slot, now), "thread slot still owned");
+    program(&core, now);
     Ok(id)
 }
 
@@ -416,8 +430,26 @@ extern "C" fn thread_start(slot: u64) -> ! {
     exit()
 }
 
-/// End the running thread. Everything it owned has been dropped.
+/// End the running thread. Everything it owned has been dropped. The
+/// threads it started are asked to stop and pass to its owner, who can
+/// still stop or wait for them.
 fn exit() -> ! {
+    let t = &THREADS[current().expect("exit outside a thread")];
+    let (me, heir) = (t.id.load(Relaxed), t.owner.load(Relaxed));
+    for (slot, child) in THREADS.iter().enumerate() {
+        let id = child.id.load(Acquire);
+        // A slot reused meanwhile has another owner and id, so neither
+        // store touches the new thread.
+        if id != 0
+            && child
+                .owner
+                .compare_exchange(me, heir, AcqRel, Relaxed)
+                .is_ok()
+        {
+            let _ = child.stop.compare_exchange(0, id, AcqRel, Relaxed);
+            wake(slot);
+        }
+    }
     Local::mask();
     let cpu = cpus::this();
     cpu.sched.core.lock().exit();
@@ -437,10 +469,11 @@ pub fn wake(slot: usize) {
     }
     let here = core::ptr::eq(cpu, cpus::this());
     let urgent = {
+        let now = clock::now();
         let mut core = cpu.sched.core.lock();
-        let urgent = core.wake(slot);
+        let urgent = core.wake(slot, now);
         if here {
-            program(&core, clock::now());
+            program(&core, now);
         }
         urgent
     };
@@ -510,19 +543,47 @@ pub fn disarm() {
     program(&core, clock::now());
 }
 
-/// Block the running thread until `ready` gives a value or the clock
-/// reaches `deadline`. `ready` must register for the wakeup it expects
-/// before it checks, as with a `Doorbell`. Returns the value and whether
-/// the thread blocked. Call with interrupts enabled.
-pub fn wait<T>(deadline: Option<Instant>, ready: impl FnMut() -> Option<T>) -> (Option<T>, bool) {
+/// How a wait ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Wait<T> {
+    /// The awaited value.
+    Ready(T),
+    /// The deadline passed first.
+    Timeout,
+    /// The thread was asked to stop. It should return, dropping what it
+    /// holds. Every later wait ends the same way at once.
+    Stopped,
+}
+
+impl<T> Wait<T> {
+    pub fn ready(self) -> Option<T> {
+        match self {
+            Wait::Ready(value) => Some(value),
+            Wait::Timeout | Wait::Stopped => None,
+        }
+    }
+}
+
+/// Block the running thread until `ready` gives a value, the clock
+/// reaches `deadline` or the thread is asked to stop. `ready` must
+/// register for the wakeup it expects before it checks, as with a
+/// `Doorbell`. Returns how the wait ended and whether the thread blocked.
+/// Call with interrupts enabled.
+pub fn wait<T>(deadline: Option<Instant>, ready: impl FnMut() -> Option<T>) -> (Wait<T>, bool) {
     struct Blocking<F> {
         ready: F,
         blocked: bool,
     }
     impl<T, F: FnMut() -> Option<T>> realos::wait::Idle for Blocking<F> {
-        type Event = T;
-        fn take(&mut self) -> Option<T> {
-            (self.ready)()
+        type Event = Wait<T>;
+        // A stop request is set before the wakeup that delivers it, and
+        // that wakeup leaves a permit if it comes before the block, so the
+        // next check here sees it.
+        fn take(&mut self) -> Option<Wait<T>> {
+            if stopping() {
+                return Some(Wait::Stopped);
+            }
+            (self.ready)().map(Wait::Ready)
         }
         fn now(&mut self) -> Instant {
             clock::now()
@@ -543,7 +604,7 @@ pub fn wait<T>(deadline: Option<Instant>, ready: impl FnMut() -> Option<T>) -> (
         ready,
         blocked: false,
     };
-    let result = realos::wait::next(&mut waiter, deadline);
+    let result = realos::wait::next(&mut waiter, deadline).unwrap_or(Wait::Timeout);
     Local::restore(true);
     // A thread woken meanwhile by this one runs now.
     preempt_point();
@@ -629,12 +690,11 @@ fn join(slot: usize, id: u64, limit: Instant) -> bool {
     let t = &THREADS[slot];
     // A stale registration left behind can only cause a spurious wakeup,
     // which the wait loop absorbs.
-    wait(Some(limit), || {
+    let (end, _) = wait(Some(limit), || {
         t.joiner.listen(me);
         (t.id.load(Acquire) != id).then_some(())
-    })
-    .0
-    .is_some()
+    });
+    end == Wait::Ready(())
 }
 
 fn find(id: u64) -> Option<usize> {
@@ -642,7 +702,10 @@ fn find(id: u64) -> Option<usize> {
 }
 
 /// Ask a thread owned by the running thread to stop, and wait until it
-/// has released its stack and everything it held.
+/// has released its stack and everything it held. A wait it is in ends at
+/// once. If the running thread is itself asked to stop meanwhile, this
+/// returns without waiting further, and the thread's exit repeats the
+/// request.
 pub fn stop(id: u64) -> Result<(), &'static str> {
     let slot = find(id).ok_or("No such thread. Try threads.")?;
     let t = &THREADS[slot];
@@ -756,7 +819,7 @@ pub fn report(c: &mut Console) {
             t.preempted.load(Relaxed),
         );
         match kind {
-            Kind::Spin => {
+            Kind::Spin | Kind::Nap => {
                 let _ = write!(c, "{:>10}", t.work.load(Relaxed));
             }
             _ => {
@@ -767,29 +830,82 @@ pub fn report(c: &mut Console) {
     }
 }
 
-/// Bytes of scratch memory each spin thread holds until it stops.
+/// Bytes of scratch memory each test thread holds until it stops, so the
+/// heap shows whether stopping released it.
 const SCRATCH: usize = 4096;
 
-/// A busy thread for `spin`. It never blocks. It fills a buffer of its
-/// own over and over and counts each pass in `work`, until asked to stop.
-pub fn spin(seed: u64) {
-    let Some(me) = current() else { return };
-    let mut scratch = alloc::vec::Vec::new();
-    if scratch.try_reserve_exact(SCRATCH).is_err() {
-        return;
+/// A test thread's buffer and the state of the numbers it writes there.
+struct Scratch {
+    me: usize,
+    bytes: alloc::vec::Vec<u8>,
+    x: u64,
+}
+
+impl Scratch {
+    fn new(seed: u64) -> Option<Scratch> {
+        let mut bytes = alloc::vec::Vec::new();
+        bytes.try_reserve_exact(SCRATCH).ok()?;
+        bytes.resize(SCRATCH, 0);
+        Some(Scratch {
+            me: current()?,
+            bytes,
+            x: seed | 1,
+        })
     }
-    scratch.resize(SCRATCH, 0u8);
-    let mut x = seed | 1;
-    while !stopping() {
-        for byte in scratch.iter_mut() {
-            x ^= x << 13;
-            x ^= x >> 7;
-            x ^= x << 17;
-            *byte = x as u8;
+    /// Fill the buffer once and count the pass in `work`.
+    fn churn(&mut self) {
+        for byte in self.bytes.iter_mut() {
+            self.x ^= self.x << 13;
+            self.x ^= self.x >> 7;
+            self.x ^= self.x << 17;
+            *byte = self.x as u8;
         }
-        THREADS[me].work.fetch_add(1, Relaxed);
+        core::hint::black_box(&self.bytes);
+        THREADS[self.me].work.fetch_add(1, Relaxed);
     }
-    core::hint::black_box(&scratch);
+}
+
+/// A busy thread for `spin`. It never blocks. It fills a buffer of its
+/// own over and over until asked to stop.
+pub fn spin(seed: u64) {
+    let Some(mut scratch) = Scratch::new(seed) else {
+        return;
+    };
+    while !stopping() {
+        scratch.churn();
+    }
+}
+
+/// A thread for `nap` that wakes often. It works for nine tenths of a
+/// slice and then sleeps for the rest, until asked to stop. A scheduler
+/// that ran every woken thread first for a full slice would give it nine
+/// tenths of the CPU beside a busy thread. RealOS gives each the same
+/// share. See docs/DESIGN.md#scheduling-policy.
+pub fn nap(seed: u64) {
+    let Some(mut scratch) = Scratch::new(seed) else {
+        return;
+    };
+    loop {
+        let rest = clock::after(SLICE * 9 / 10);
+        while clock::now() < rest {
+            if stopping() {
+                return;
+            }
+            scratch.churn();
+        }
+        if wait(Some(clock::after(SLICE / 10)), || None::<()>).0 == Wait::Stopped {
+            return;
+        }
+    }
+}
+
+/// A thread for `park`. It holds its buffer and waits with no deadline
+/// until asked to stop, which ends the wait.
+pub fn park(seed: u64) {
+    let Some(_scratch) = Scratch::new(seed) else {
+        return;
+    };
+    while wait(None, || None::<()>).0 != Wait::Stopped {}
 }
 
 /// For the crash tests: a thread that writes just below its own stack,

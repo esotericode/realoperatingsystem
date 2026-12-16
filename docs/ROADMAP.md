@@ -146,12 +146,15 @@ a [performance comparison](DESIGN.md#when-to-measure-performance).
    and a reproducible example build with symbols. Deny unauthorized
    handles. Exercise a stale handle, a child exiting during a wait and
    repeated spawn and exit with no leaked resources.
-9. **Try three programs.** Reuse the editor's in-memory draft, a background
-   calculation and `flight` drawing into a bounded preview surface. The
-   console still owns display and input. Run them together on one CPU and
+9. **Try three programs.** An experimental user-space editor validates the
+   architecture. It reuses the kernel editor's line editing and in-memory
+   draft. Beside it run a background calculation and `flight` drawing into
+   a bounded preview surface. The console still owns display and input. Run them together on one CPU and
    several. Crash the calculation, collect its report, keep typing in the
    intact draft and verify that the preview advances. Restart the worker.
-   No persistent volume or complete window system is required.
+   No persistent volume or complete window system is required. Where
+   practical, the experimental editor grows into step 13's everyday
+   editor rather than being rewritten.
 
 ## v0.6.0 Communication, files and drivers
 
@@ -172,8 +175,9 @@ a [performance comparison](DESIGN.md#when-to-measure-performance).
     decoding behind input events. Use the existing polled NVMe driver to
     exercise the block interface. Test missing devices, refusal of writes
     on read-only drives and removal with a waiting caller.
-13. **Everyday programs.** Move the shell and editor outside the kernel.
-    Reuse line editing and document logic. Keep the familiar keys, storage
+13. **Everyday programs.** Complete the move of the everyday shell and
+    editor into user space, growing step 9's experimental editor where
+    practical. Reuse line editing and document logic. Keep the familiar keys, storage
     labels, error messages and discard behavior. End a stuck shell and
     reach the recovery console. Build an example outside the kernel tree
     using the [application development kit](ARCHITECTURE.md#application-development-and-portability).
@@ -230,6 +234,14 @@ a [performance comparison](DESIGN.md#when-to-measure-performance).
     intended writes and obtain the owner's approval at that time. Boot
     from the SSD without the stick. Verify persistence, recovery boot
     and selection of a previous working build. An upgrade preserves files.
+
+**Optional: start the Dell from its SSD sooner.** If the owner wants this
+convenience before step 20, the Dell's Linux can copy Limine and a numbered
+RealOS build onto the SSD's existing EFI partition and add a firmware boot
+entry. The owner runs those commands from Linux. RealOS still writes
+nothing to the SSD, files still last for one boot, and the USB stick stays
+the recovery path. This is not a milestone. Don't divert development
+toward it.
 
 ## v0.9.0 Platform and input
 

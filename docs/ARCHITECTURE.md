@@ -343,7 +343,7 @@ and matching symbols as the workspace expands to include applications.
 | Single-CPU descriptors, heap, frame allocation and crash path | Keep tested logic. Protect shared state and add per-CPU stacks and reporting. | Before simultaneous CPU access in v0.3 |
 | Kernel page tables and guards | Keep. Add shared mapping rules, invalidation and process address spaces. | v0.3 through v0.5 |
 | APIC routes, PIC fallback and keyboard queue | Keep diagnostics. Add safe wakeups and device-independent events. | v0.4 through v0.6 |
-| Built-in shell, editor, `sky` and `flight` | Reuse editing and drawing code in programs. Retain a small kernel recovery console. | First programs in v0.5, everyday tools in v0.6 |
+| Built-in shell, editor, `sky` and `flight` | Reuse editing and drawing code in programs. Retain a small kernel recovery console. | An experimental editor in v0.5 grows into the everyday tools of v0.6 |
 | `RamFiles` owns text and the current directory | Temporary coupling. Keep drafts in the editor, move directories to processes and bytes to the VFS. | v0.6 |
 | Polled QEMU NVMe and legacy PCI access | Evolve into asynchronous block I/O, ECAM and interrupt-driven NVMe. Keep read-only enforcement. | v0.7 |
 | GPT and whole-tree snapshots | Keep GPT. Keep snapshots as a test backend until another format passes recovery tests. | v0.7 |
@@ -360,19 +360,24 @@ code for hardware behavior without copying it.
 
 ## Decision log
 
-A decision gives future work a constraint. A proposal needs evidence or
-owner review before adoption. Record the reason when a decision changes.
+A decision gives future work a constraint. **Owner** marks a direction
+the owner originated. **Owner-approved** marks an agent recommendation the
+owner approved. Both carry the owner's authority. **Interim** holds until
+the owner decides. A **proposal** needs evidence or owner review before
+adoption. Record the reason when a decision changes.
 
 | Date | Status | Direction and reason |
 | --- | --- | --- |
 | 2026-12-15 | Owner | Build for modern Intel and AMD PCs about as new as the Dell or newer, with SSDs. Discover features so the Dell can remain a reference without becoming a requirement. |
-| 2026-12-15 | Owner | Do it right, even if it takes longer. Build foundations before the features that depend on them and give temporary code a replacement condition. |
+| 2026-12-15 | Owner | Approach RealOS as a serious, general-purpose OS that could become genuinely useful every day. Whether it replaces the owner's current OS will be discovered along the way. |
+| 2026-12-15 | Owner | Do it right, even if it takes longer. Build foundations before the features that depend on them and give temporary code a replacement condition. Don't bend the plan toward an arbitrary milestone. |
 | 2026-12-15 | Owner | Keep a modular monolithic Rust kernel with drivers inside. Preserve useful behavior while replacing temporary code incrementally. |
-| 2026-12-15 | Accepted | Native handles, explicit spawn and a Rust library first. Enable source ports without promising Linux binary compatibility. |
+| 2026-12-15 | Owner-approved | Native handles, explicit spawn and a Rust library first. Enable source ports without promising Linux binary compatibility. The owner delegated this choice and approved the result. |
 | 2026-12-15 | Owner | Reading the Dell SSD is allowed. Writes and erasure need approval at the time. |
-| 2026-12-15 | Accepted | Prove isolated programs before physical storage. Use rights from the first handles and share event semantics across applications and drivers. |
-| 2026-12-15 | Accepted | Keep storage replaceable and plan rollback before installation so upgrades can preserve work. |
-| 2026-12-15 | Owner | Preserve responsiveness. Measure against a meaningful comparison when it informs a decision. Avoid arbitrary speed targets. |
+| 2026-12-15 | Owner-approved | Prove isolated programs before physical storage. Use rights from the first handles and share event semantics across applications and drivers. |
+| 2026-12-15 | Owner-approved | Keep storage replaceable and plan recovery and rollback before installation so upgrades can preserve work. |
+| 2026-12-15 | Owner | Make RealOS fast, responsive and efficient. Measure for a purpose, such as catching a regression or investigating something that feels sluggish. Don't spend development time chasing arbitrary benchmark numbers. |
+| 2026-12-15 | Owner | Step 9's experimental user-space editor validates the architecture. Where practical it evolves into the everyday editor of step 13 instead of being rewritten. |
 | 2026-12-15 | Interim | Keep third-party code permissive pending a project license. |
 | 2026-12-15 | Proposed | Use Limine for secondary CPU startup after validating the handoff. |
 | 2026-12-15 | Proposed | Use FAT32 for EFI and evaluate a native copy-on-write filesystem alongside existing options for data. |

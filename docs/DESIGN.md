@@ -60,6 +60,10 @@ programs and a driver model, and which of today's choices are stopgaps.
 
 ## When to measure performance
 
+RealOS should be fast, responsive and efficient. Measurements serve that
+goal. They catch regressions and explain something that feels sluggish.
+They are not a score to chase.
+
 Start with a decision. What did someone notice, what two cases can we
 compare, and what would we change if the difference held up? If there is
 no useful answer, try the feature, check correctness and move on. Routine

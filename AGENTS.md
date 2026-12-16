@@ -42,8 +42,11 @@ in QEMU. Both run targets build a new numbered image.
   time behind a small interface. Check assumptions about preemption,
   interrupts and other CPUs before changing who can call the code.
   Give temporary implementations a [replacement condition](docs/ARCHITECTURE.md#what-todays-code-becomes).
-  Distinguish decisions, proposals and open questions. A roadmap entry
-  alone does not settle a design choice.
+  Distinguish the owner's decisions, owner-approved recommendations,
+  proposals and open questions in the [decision log](docs/ARCHITECTURE.md#decision-log).
+  The first two carry the owner's authority. Preserve the direction they
+  set, and propose a change there rather than drifting from it. A roadmap
+  entry alone does not settle a design choice.
 - Favor simple, familiar designs. The kernel is monolithic Rust with a
   small assembly boundary, with drivers inside it. RealOS has its own
   system interface. Linux or POSIX binary compatibility is a non-goal.
@@ -69,9 +72,11 @@ in QEMU. Both run targets build a new numbered image.
 - Preserve the USB report that works before keyboard and timer setup.
   Test the polling keyboard path separately from the interrupt-driven shell.
   The Dell can have a working i8042 even with its firmware flag clear.
-- Use [performance comparisons](docs/DESIGN.md#when-to-measure-performance)
-  to answer a question that could change a decision. Skip benchmarking
-  when there is no useful comparison. Never invent a latency, startup,
+- The owner wants RealOS fast, responsive and efficient. Use
+  [performance comparisons](docs/DESIGN.md#when-to-measure-performance)
+  to catch regressions, investigate something that feels sluggish or
+  answer a question that could change a decision. Don't spend development
+  time chasing benchmark numbers. Never invent a latency, startup,
   throughput or memory target to complete a milestone. Keep correctness
   tests for lost input, timeouts, resource leaks and stalled work.
   If a numerical limit matters, document who or what requires it.

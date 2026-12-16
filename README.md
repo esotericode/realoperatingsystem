@@ -17,7 +17,13 @@ tests passed on the Latitude 5520, including the input test. See the
 [hardware record](docs/DESIGN.md#hardware-record) for this run and
 earlier USB boot, editing, restart and shutdown results.
 
-**New in `v0.2.1-b0053`.** Run `selftest` from the normal shell for a
+**New in `v0.2.1-b0058`.** The boot CPU runs [preemptible
+threads](docs/DESIGN.md#threads). Type `spin 2` to start two busy
+threads, then `threads` to watch them take turns while you type or fly.
+`stop all` ends them and returns their memory. See [the Dell
+check](docs/ROADMAP.md#dell-hardware-test) for this build.
+
+**Hardware self-test.** Run `selftest` from the normal shell for a
 [hardware report](docs/DESIGN.md#hardware-self-test) you can capture in
 one photo. It checks the processors, timers, kernel memory and keyboard.
 When prompted, leave the keyboard alone for about five seconds, then

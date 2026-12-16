@@ -6,7 +6,7 @@ import tomllib
 TARGET = Path("target")
 # Fresh clones have no local counter. Keep the last shared build number
 # here so they cannot silently reuse the name of a published image.
-LAST_SHARED_BUILD = 53
+LAST_SHARED_BUILD = 58
 
 
 def reserve():

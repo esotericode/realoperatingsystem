@@ -289,6 +289,22 @@ The owner reported that all tests passed on the Latitude 5520, including
 input, for `v0.2.1-b0053`. See the [hardware record](DESIGN.md#hardware-record)
 for the build ID and evidence. The next task is [threads on every CPU](#next-task).
 
+**Pending: threads on `v0.2.1-b0058`**, displayed kernel ID
+`68ac615ac1ad82f4`. It adds [threads on the boot CPU](#threads-on-one-cpu)
+and passed every QEMU suite. On the Dell, choose **RealOS shell** and try:
+
+1. `spin 2`, then `threads`. Two spin threads should be listed as
+   `ready`, with growing `Work` and `CPU time`.
+2. Type a long `echo` line quickly, then run `flight` for a few seconds
+   and press Esc. Typing and the stars should feel as smooth as before.
+3. `threads` again. Both spin threads should have more work and CPU
+   time. Photograph this screen.
+4. `stop all` should print `Stopped 2 threads.` Then run `selftest` as
+   below and photograph the totals.
+
+Report anything that feels slower than b0053, any missed key and the
+build label on screen.
+
 ### Repeating the test
 
 1. Boot the USB stick with F12. On the RealOS menu, press Down once and

@@ -8,6 +8,7 @@ use crate::{
     cpus::{self, Cpu},
     descriptors,
     hardware::{self, RawSerial},
+    threads,
     video::{BG, GOLD, MUTED, Video, WHITE},
 };
 use core::{
@@ -204,6 +205,10 @@ impl Report {
         }
     }
     fn finish(mut self) -> ! {
+        // The running thread's slot and atomics. No lock is taken.
+        if let Some((id, name)) = threads::describe() {
+            self.line(14, MUTED, false, format_args!("Thread    {id} ({name})"));
+        }
         self.line(
             15,
             MUTED,
@@ -288,6 +293,8 @@ extern "C" fn fatal_exception(f: &Frame) -> ! {
         let kernel = cpus::this().stacks()[0];
         let cause = if (kernel.bottom - 4096..kernel.bottom).contains(&f.cr2) {
             "Kernel stack guard hit"
+        } else if threads::guard_owner(f.cr2).is_some() {
+            "Thread stack guard hit"
         } else if f.error & 8 != 0 {
             "Invalid page table entry"
         } else if f.error & 1 == 0 {
@@ -359,6 +366,9 @@ extern "C" fn fatal_exception(f: &Frame) -> ! {
     // Identify the storage of the actual hardware frame independently of
     // the vector. The reporter itself runs on another stack in irq.S.
     let at = core::ptr::from_ref(f) as u64;
+    if let Some(id) = threads::stack_owner(at) {
+        r.line(13, MUTED, false, format_args!("Entry stack    Thread {id}"));
+    }
     let reporter = descriptors::stacks()[5];
     let own = cpus::this().stacks();
     for (i, stack) in own.iter().chain([&reporter]).enumerate() {
@@ -434,10 +444,13 @@ pub fn test_early_panic() {
 }
 
 #[cfg(feature = "fault-tests")]
-pub fn exercise() {
+pub fn exercise(memory: &mut crate::memory::Memory) {
     match boot::arguments().as_bytes() {
         // Return to the shell so the sharing test can exercise failures.
         b"heap-check" | b"clock-check" | b"clock-skew" | b"cpu-failures" => (),
+        // A thread overflows its stack once the shell waits for a key.
+        b"thread-stack" => crate::threads::fault(memory, false),
+        b"thread-lock" => crate::threads::fault(memory, true),
         b"panic" | b"deaf" => panic!("Diagnostic test panic"),
         // Another CPU fails while this one waits for a key.
         b"cpu-panic" => crate::cpus::fail_elsewhere(),

@@ -6,7 +6,7 @@ use crate::{
     cpus, flight, hardware,
     memory::Memory,
     platform::Discovery,
-    processor,
+    processor, threads,
 };
 use core::{
     fmt::{self, Write},
@@ -77,14 +77,15 @@ fn timer(local: bool) -> Result<(u128, u128), &'static str> {
         let before = ticks();
         let start = clock::now();
         if local {
-            apic::arm(start + flight::FRAME, start);
+            // Through the scheduler, which owns this CPU's timer.
+            threads::arm(start + flight::FRAME);
         }
         let fired = wait_until(clock::now, start + Duration::from_secs(1), || {
             ticks() != before
         });
         let elapsed = clock::now().saturating_since(start).as_micros();
         if local {
-            apic::disarm();
+            threads::disarm();
         }
         if !fired? {
             return Err("No interrupt within one second");

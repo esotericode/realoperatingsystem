@@ -127,10 +127,11 @@ pub enum Stage {
     Keyboard,
     Timer,
     Processors,
+    Threads,
     Storage,
     Shell,
 }
-const STAGES: [&str; 16] = [
+const STAGES: [&str; 17] = [
     "Kernel entry",
     "Framebuffer setup",
     "Processor check",
@@ -145,6 +146,7 @@ const STAGES: [&str; 16] = [
     "i8042 keyboard setup",
     "Timer setup",
     "Processor startup",
+    "Thread scheduler",
     "Data disk",
     "Interactive shell",
 ];

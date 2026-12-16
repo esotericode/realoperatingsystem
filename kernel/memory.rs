@@ -9,6 +9,9 @@ use core::{fmt::Write, ptr};
 use realos::frames::{Frame, Layout, PAGE, Pool, Region};
 
 mod paging;
+#[cfg(feature = "fault-tests")]
+pub use paging::thread_stack;
+pub use paging::{thread_guard, thread_stack_at};
 
 pub struct Memory {
     root: Option<realos::paging::Root>,
@@ -23,6 +26,9 @@ pub struct Memory {
     // frames behind those stacks.
     cpus: usize,
     stack_frames: usize,
+    // Thread slots whose stacks are mapped, as bits, and their frames.
+    thread_stacks: u128,
+    thread_frames: usize,
 }
 
 impl Memory {
@@ -63,6 +69,8 @@ impl Memory {
             devices: 0,
             cpus: 0,
             stack_frames: 0,
+            thread_stacks: 0,
+            thread_frames: 0,
         }
     }
     pub fn status(&self, c: &mut Console) {
@@ -90,6 +98,14 @@ impl Memory {
                 c,
                 "CPU stacks     {} CPUs, {} frames",
                 self.cpus, self.stack_frames
+            );
+        }
+        if self.thread_stacks != 0 {
+            let _ = writeln!(
+                c,
+                "Thread stacks  {} slots, {} frames",
+                self.thread_stacks.count_ones(),
+                self.thread_frames
             );
         }
         if self.dma > 0 {

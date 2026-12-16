@@ -24,6 +24,7 @@ use crate::{
     hardware::{self, Serial},
     memory::Memory,
     sync::Lock,
+    threads,
 };
 use alloc::{boxed::Box, vec::Vec};
 use core::{
@@ -72,6 +73,18 @@ pub struct Cpu {
     number: u32,
     apic: AtomicU32,
     stack_top: u64,
+    // Changed by this CPU alone, through GS in one instruction, so a
+    // thread cannot move between reading the block's address and
+    // updating the count. See crate::threads.
+    /// Locks held by the running thread. It is not switched out while
+    /// any are held.
+    pub preempt: AtomicU32,
+    /// Nonzero when a thread should run in place of the current one.
+    /// Other CPUs may set it.
+    pub resched: AtomicU32,
+    /// The thread slot running here, or `u32::MAX` before threads start.
+    pub thread: AtomicU32,
+    pub sched: threads::Sched,
     stacks: [Stack; 5],
     pub stop: Member,
     state: AtomicU8,
@@ -95,7 +108,13 @@ const _: () = {
     assert!(offset_of!(Cpu, this) == 0);
     assert!(offset_of!(Cpu, number) == 8);
     assert!(offset_of!(Cpu, stack_top) == 16);
+    assert!(offset_of!(Cpu, preempt) == PREEMPT);
+    assert!(offset_of!(Cpu, resched) == RESCHED);
+    assert!(offset_of!(Cpu, thread) == THREAD);
 };
+const PREEMPT: usize = 24;
+const RESCHED: usize = 28;
+const THREAD: usize = 32;
 
 impl Cpu {
     const fn new(this: *const Cpu, number: u32, state: u8) -> Cpu {
@@ -104,6 +123,10 @@ impl Cpu {
             number,
             apic: AtomicU32::new(0),
             stack_top: 0,
+            preempt: AtomicU32::new(0),
+            resched: AtomicU32::new(0),
+            thread: AtomicU32::new(u32::MAX),
+            sched: threads::Sched::new(),
             stacks: [Stack::NONE; 5],
             stop: Member::new(),
             state: AtomicU8::new(state),
@@ -165,6 +188,11 @@ impl Cpu {
     pub fn idle(&self) -> bool {
         self.ready() && self.doorbell.listening()
     }
+
+    /// Announces that this CPU may halt, for whoever gives it work.
+    pub fn doorbell(&self) -> &Doorbell {
+        &self.doorbell
+    }
 }
 
 /// The boot CPU's block. irq.S loads its address into GS first thing.
@@ -190,6 +218,57 @@ pub fn number() -> u32 {
         asm!("mov {:e}, gs:[8]", out(reg) number, options(nostack, readonly, preserves_flags));
     }
     number
+}
+
+/// Hold off thread switches on this CPU. One instruction, so the thread
+/// cannot move to another CPU between finding the count and raising it.
+/// Without `nomem`, it is a compiler barrier.
+pub fn disable_preemption() {
+    // SAFETY: GS holds this CPU's block, whose count sits at PREEMPT.
+    // Only this CPU changes it, and interrupts restore what they change.
+    unsafe { asm!("inc dword ptr gs:[{}]", const PREEMPT, options(nostack)) }
+}
+
+/// Undo one `disable_preemption`. Returns true if that was the last and
+/// a switch is waiting. The caller then calls threads::preempt_point.
+pub fn enable_preemption() -> bool {
+    let waiting: u32;
+    // SAFETY: as in `disable_preemption`. Read the request after the
+    // count drops: once it is zero, an interrupt switches by itself.
+    unsafe {
+        asm!(
+            "dec dword ptr gs:[{p}]",
+            "mov {w:e}, 0",
+            "jnz 2f",
+            "mov {w:e}, gs:[{r}]",
+            "2:",
+            p = const PREEMPT,
+            r = const RESCHED,
+            w = out(reg) waiting,
+            options(nostack),
+        )
+    }
+    waiting != 0
+}
+
+/// Whether a switch was requested on this CPU.
+pub fn resched() -> bool {
+    let waiting: u32;
+    // SAFETY: as in `number`.
+    unsafe {
+        asm!("mov {:e}, gs:[{}]", out(reg) waiting, const RESCHED, options(nostack, readonly, preserves_flags));
+    }
+    waiting != 0
+}
+
+/// The thread slot running on this CPU, or `u32::MAX` before threads.
+pub fn thread() -> u32 {
+    let slot: u32;
+    // SAFETY: as in `number`.
+    unsafe {
+        asm!("mov {:e}, gs:[{}]", out(reg) slot, const THREAD, options(nostack, readonly, preserves_flags));
+    }
+    slot
 }
 
 // Every prepared CPU by number, published once before any is released.

@@ -2,9 +2,15 @@
 //! docs/DESIGN.md#sharing lists the shared state, its owners and locks.
 //!
 //! Lock order: the serial lock may be held while the heap lock is taken,
-//! because formatting a record may allocate. The heap, CMOS and PCI
-//! configuration locks are leaves. Nothing is locked while one is held.
-//! No interrupt handler takes any of them, and no holder waits for input.
+//! because formatting a record may allocate. The heap, CMOS, PCI
+//! configuration and run queue locks are leaves. Nothing is locked while
+//! one is held. Interrupt handlers take only the run queues, which are
+//! IrqLocks. No holder waits for input.
+//!
+//! Holding any lock keeps the running thread on its CPU: a thread switch
+//! requested meanwhile happens when the last lock is released. A holder
+//! that tries to block panics, so it never waits for another thread on
+//! its CPU.
 use core::arch::asm;
 
 /// This CPU, as the locks see it.
@@ -27,7 +33,19 @@ impl realos::lock::Cpu for Local {
     fn id() -> u32 {
         crate::cpus::number()
     }
+    fn disable_preemption() {
+        crate::cpus::disable_preemption();
+    }
+    fn enable_preemption() {
+        if crate::cpus::enable_preemption() {
+            crate::threads::preempt_point();
+        }
+    }
 }
 
 /// A lock for state no interrupt handler touches.
 pub type Lock<T> = realos::lock::Lock<T, Local>;
+
+/// A lock for state interrupt handlers also reach. Interrupts stay
+/// masked on this CPU while it is held.
+pub type IrqLock<T> = realos::lock::IrqLock<T, Local>;

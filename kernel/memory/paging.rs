@@ -4,6 +4,7 @@ use super::*;
 use crate::descriptors::{self, Stack};
 use alloc::vec::Vec;
 use core::arch::{asm, x86_64::__cpuid};
+use core::sync::atomic::{Ordering::SeqCst, compiler_fence};
 use limine::memory_map::EntryType;
 use realos::paging::{Kind, Root, Store};
 type Result<T> = core::result::Result<T, &'static str>;
@@ -18,10 +19,56 @@ const CPUS: u64 = 0xffff_fffe_0000_0000;
 const SLOT: u64 = 256 * 1024;
 const SLOTS: usize = ((HEAP - CPUS) / SLOT) as usize;
 const RELEASE_PAGES: usize = (SLOT / PAGE) as usize - 1;
-// Other CPUs run the idle loop and short jobs. Threads will bring their
-// own stacks in v0.4. The IST stacks match the boot CPU's.
+// Other CPUs run the idle loop and short jobs. The IST stacks match the
+// boot CPU's.
 const KERNEL_STACK: u64 = 64 * 1024;
 const IST_STACK: u64 = 32 * 1024;
+// The 4 GiB below the CPU slots hold one slot per thread, by thread slot
+// number: an unmapped guard page, the stack, then unmapped pages up to
+// the next slot. A slot's stack is mapped when a thread first needs it
+// and stays mapped for the next thread in that slot, because unmapping
+// would need every CPU to flush its TLB. The shell keeps the boot stack.
+const THREADS: u64 = CPUS - (1 << 32);
+const THREAD_SLOT: u64 = 128 * 1024;
+const THREAD_STACK: u64 = 64 * 1024;
+/// Slots whose stacks Memory tracks.
+const THREAD_SLOTS: usize = 128;
+const _: () = assert!(crate::threads::MAX <= THREAD_SLOTS);
+const _: () = assert!(THREAD_SLOTS as u64 * THREAD_SLOT <= CPUS - THREADS);
+const _: () = assert!(PAGE + THREAD_STACK + PAGE <= THREAD_SLOT);
+
+/// Thread slot `slot`'s stack, mapped or not.
+pub fn thread_stack(slot: usize) -> Stack {
+    let bottom = THREADS + slot as u64 * THREAD_SLOT + PAGE;
+    Stack {
+        name: "Thread",
+        bottom,
+        top: bottom + THREAD_STACK,
+    }
+}
+
+// The slot whose part of the window holds `address`.
+fn thread_slot(address: u64) -> Option<usize> {
+    let slot = (address.checked_sub(THREADS)? / THREAD_SLOT) as usize;
+    (slot < crate::threads::MAX).then_some(slot)
+}
+
+/// The thread slot whose stack holds `address`, for crash reports.
+pub fn thread_stack_at(address: u64) -> Option<usize> {
+    let slot = thread_slot(address)?;
+    let stack = thread_stack(slot);
+    (stack.bottom..stack.top).contains(&address).then_some(slot)
+}
+
+/// The thread slot whose guard page holds `address`: the page below its
+/// stack or the page above. For crash reports.
+pub fn thread_guard(address: u64) -> Option<usize> {
+    let slot = thread_slot(address)?;
+    let stack = thread_stack(slot);
+    let below = stack.bottom - PAGE..stack.bottom;
+    let above = stack.top..stack.top + PAGE;
+    (below.contains(&address) || above.contains(&address)).then_some(slot)
+}
 
 /// CPU `number`'s stacks in its slot, each after an unmapped guard page.
 fn cpu_stacks(number: usize) -> [Stack; 5] {
@@ -69,6 +116,9 @@ impl Store for Tables<'_> {
         let p = ptr::with_exposed_provenance_mut::<u64>((self.base + frame.address()) as usize);
         // SAFETY: fresh exclusively owned, aligned page in the direct map.
         unsafe { p.write_bytes(0, 512) };
+        // Other CPUs may walk these tables. Keep the zeroing before the
+        // entry that links the new table. x86 keeps stores in order.
+        compiler_fence(SeqCst);
         Some(frame.address())
     }
     fn read(&self, page: u64, index: usize) -> u64 {
@@ -78,7 +128,9 @@ impl Store for Tables<'_> {
     }
     fn write(&mut self, page: u64, index: usize, value: u64) {
         let p = ptr::with_exposed_provenance_mut::<u64>((self.base + page) as usize);
-        // SAFETY: only empty entries, one CPU and IF clear, aligned u64.
+        // SAFETY: aligned u64 in a private table. Only the foreground
+        // that owns Memory writes, and only entries that are not present,
+        // so no CPU can hold a translation they replace.
         unsafe { p.add(index).write_volatile(value) }
     }
 }
@@ -106,7 +158,7 @@ fn guarded(root: &Root, s: &Tables<'_>, stack: &Stack, page: impl Fn(u64) -> boo
         && (stack.bottom..stack.top).step_by(PAGE as usize).all(page)
 }
 
-fn check(root: &Root, s: &Tables<'_>, cpus: usize) -> bool {
+fn check(root: &Root, s: &Tables<'_>, cpus: usize, threads: u128) -> bool {
     let (base, phys) = boot::image();
     let good = |va, kind| {
         let pa = phys + (va - base);
@@ -129,6 +181,16 @@ fn check(root: &Root, s: &Tables<'_>, cpus: usize) -> bool {
         .all(|stack| guarded(root, s, stack, |v| good(v, Kind::Data)))
         && (1..=cpus).all(|n| cpu_stacks(n).iter().all(|st| guarded(root, s, st, frame)))
         && (0..=RELEASE_PAGES as u64).all(|i| root.matches(s, CPUS + i * PAGE, None))
+        && (0..THREAD_SLOTS).all(|n| {
+            let stack = thread_stack(n);
+            if threads & 1 << n != 0 {
+                guarded(root, s, &stack, frame)
+            } else {
+                (stack.bottom..stack.top)
+                    .step_by(PAGE as usize)
+                    .all(|v| root.matches(s, v, None))
+            }
+        })
 }
 
 // Limine attributes for the selected framebuffer. Keep the actual pitch,
@@ -252,7 +314,7 @@ impl Memory {
             Kind::Device
         };
         direct(fb, len, cache)?;
-        if !check(&root, &s, 0)
+        if !check(&root, &s, 0, 0)
             || !root.matches(&s, self.base + fb, Some((fb, cache)))
             || old == root.address()
         {
@@ -425,6 +487,42 @@ impl Memory {
         Ok(stacks)
     }
 
+    /// Map thread slot `slot`'s stack, unless an earlier thread in that
+    /// slot already has. Its frames stay mapped for later threads in the
+    /// slot. Call from the foreground that owns Memory.
+    pub fn map_thread_stack(&mut self, slot: usize) -> Result<Stack> {
+        let stack = thread_stack(slot);
+        if slot >= crate::threads::MAX {
+            return Err("thread slot outside the stack window");
+        }
+        if self.thread_stacks & 1 << slot != 0 {
+            return Ok(stack);
+        }
+        let pages = ((stack.top - stack.bottom) / PAGE) as usize;
+        // The stack and at most three new tables. Failing part way would
+        // strand the mapped part, so make sure the frames exist first.
+        if self.pool.free() < pages + 3 {
+            return Err("Not enough free memory for a thread stack.");
+        }
+        let mut store = Tables {
+            base: self.base,
+            pool: &mut self.pool,
+        };
+        let root = self.root.as_mut().ok_or("missing kernel page tables")?;
+        for page in (stack.bottom..stack.top).step_by(PAGE as usize) {
+            let frame = store
+                .pool
+                .allocate()
+                .ok_or("out of frames for a thread stack")?;
+            root.map(&mut store, page, frame.address(), PAGE, Kind::Data)?;
+            self.thread_frames += 1;
+        }
+        // No CPU used these addresses, and x86 does not cache entries
+        // that are not present, so no TLB needs flushing.
+        self.thread_stacks |= 1 << slot;
+        Ok(stack)
+    }
+
     /// Lend `write` a writable alias of each 32-byte bootloader record at
     /// `records`, which are direct-map addresses. Limine's MP entries need
     /// one write each, but the direct map keeps loader memory read-only.
@@ -504,7 +602,7 @@ impl Memory {
         if cr3 != root.address()
             || cr0 & (1 << 16) == 0
             || !nx_enabled()
-            || !check(root, &store, self.cpus)
+            || !check(root, &store, self.cpus, self.thread_stacks)
         {
             return Err("Kernel protection check failed.");
         }
@@ -547,6 +645,16 @@ impl Memory {
                 c,
                 "{:<15}{:>3} x 5 stacks    All guards unmapped",
                 "Other CPUs", self.cpus
+            );
+        }
+        let threads = self.thread_stacks.count_ones();
+        if threads > 0 {
+            let _ = writeln!(
+                c,
+                "{:<15}{:>3} x {} KiB    All guards unmapped",
+                "Thread stacks",
+                threads,
+                THREAD_STACK / 1024
             );
         }
         if let Some((_, len)) = self.heap {

@@ -207,7 +207,9 @@ checks via the CPU interrupt stack table. A sixth stack runs the final
 reporter. Only the CPU [elected to report](#crash-reports) switches to it. Guards become active at the root switch and catch accesses to the
 guard pages. A jump over an entire guard can still corrupt adjacent memory.
 Each other CPU has its own kernel and interrupt stacks between guards in
-a [separate window](#stacks-and-descriptors). `protect` checks them too.
+a [separate window](#stacks-and-descriptors). Each [thread](#threads)
+other than the shell has a 64 KiB stack between guards in a window of
+its own. `protect` checks them too.
 
 ## Clock
 
@@ -347,12 +349,16 @@ through [one loop](../src/wait.rs). A caller asks for the next scan code,
 either with no time limit or until an absolute deadline. With interrupts
 masked, the loop takes a queued byte, or reads the clock and returns at an
 expired deadline. Otherwise it arms the wake timer, reads the clock again
-and halts with `sti` and `hlt`. After every wakeup it starts over. Before
-returning it disarms any timer it armed. A wait without a deadline arms
-nothing, so no timer runs while the prompt is idle.
+and blocks the shell's [thread](#threads). The CPU runs other threads, or
+its idle thread halts with `sti` and `hlt`. After every wakeup the loop
+starts over. Before returning it disarms any timer it armed. A wait
+without a deadline arms nothing, so no timer runs while the prompt is
+idle.
 
-A timer interrupt only wakes the CPU. Its handler counts and acknowledges.
-The clock decides whether the deadline has passed, and a queued key wins
+A timer interrupt only lets the scheduler look at the clock. Its handler
+counts, wakes threads whose deadlines have passed, ends a slice that ran
+out and acknowledges. The clock decides whether a deadline has passed,
+and a queued key wins
 over an expired deadline. An early wakeup, a wakeup caused by another
 interrupt and a timer interrupt raised just before disarming are therefore
 harmless. The last of these arrives after the wait and runs only the
@@ -361,10 +367,12 @@ before it draws a due frame.
 
 The loop is the single-CPU form of the [wait and notification
 primitive](ARCHITECTURE.md#interprocess-communication). Masked interrupts
-act as its lock, and `hlt` is how it blocks. With threads, blocking will
-hand the CPU to the scheduler and arming will add the deadline to that
-CPU's timer queue. The rule stays the same. Check readiness and register
-the wakeup under the lock, then sleep and check again.
+act as its lock. Blocking hands the CPU to the scheduler, and arming
+records the thread's deadline in its CPU's scheduler, which programs the
+timer. The rule stays the same. Check readiness and register the wakeup
+under the lock, then sleep and check again. The shell registers as the
+keyboard's reader before it checks the queue, and IRQ1 wakes the
+registered reader after queuing a byte.
 
 ### Wake timer
 
@@ -458,16 +466,19 @@ where one is natural. Rust's borrow rules then enforce it.
 | Serial port | Any code outside interrupt handlers | `Lock` for each record. The crash reporter bypasses it | |
 | CMOS index and data | `date` | `Lock` for each access pair | |
 | PCI configuration ports | Storage | `Lock` for each access | |
-| Keyboard queue | IRQ1 produces and the shell consumes, both on the boot CPU | One producer and one consumer. Masked interrupts while [waiting](#waiting) | The consumer moves to another CPU. Use a [doorbell](#waking-another-cpu) |
+| Keyboard queue | IRQ1 produces and the shell thread consumes, both on the boot CPU | One producer and one consumer. Masked interrupts while [waiting](#waiting). The reader registers on a doorbell, which IRQ1 rings | The shell moves to another CPU. The doorbell already orders both sides |
 | Keyboard controller ports | Setup, then IRQ1. Restart writes one command | Owner: IRQ1 after setup. The restart command reads nothing back | |
 | Framebuffer | The console, lent to `flight` | Owner. The crash reporter takes over | A compositor owns it |
 | Local APIC and its timer | Each CPU's waits and startup. The boot CPU sends IPIs | Per-CPU registers. Mode and rate are written before other CPUs start their timers | |
 | I/O APIC, PIC and PIT | Interrupt setup with interrupts masked. Handlers acknowledge the PIC | Boot setup | Drivers change routes at run time |
 | Descriptor tables | Each CPU at entry | Per-CPU GDT and TSS, written before release. The IDT is shared and read-only | |
-| Entry and interrupt stacks | Each CPU | Per CPU, between guards | Threads get their own stacks |
+| Entry and interrupt stacks | Each CPU | Per CPU, between guards. Interrupts run on the interrupted thread's stack | User mode needs the TSS to name the running thread's stack |
+| Thread table | The scheduler, interrupt handlers, `threads` and the crash reporter | A slot is claimed by compare-exchange. Its fields are atomics, except the saved stack pointer, which only the switch that owns the thread touches | Threads move between CPUs |
+| A CPU's scheduler | That CPU's switches and interrupts, and wakeups | `IrqLock` named Run queue, a leaf | Other CPUs schedule threads |
+| Thread stacks | The thread in that slot | Owner. Mapped once, reused by the next thread in the slot | Unused stacks are unmapped after a TLB shootdown |
 | Reporter stack | The elected reporter | [Election](#crash-reports) before use | |
 | CPU list and blocks | Any CPU and the crash reporter | Published once before release. Other CPUs touch only a block's atomics, doorbell and mailbox | |
-| A CPU's mailbox | The boot CPU posts and that CPU takes | Senders take turns with a `Lock`. One slot with tickets | A run queue per CPU |
+| A CPU's mailbox | The boot CPU posts and other CPUs take | Senders take turns with a `Lock`. One slot with tickets | A run queue per CPU, as on the boot CPU |
 | Clock | Any context | Published once. Readers keep an atomic maximum. Startup [checks agreement](#clock-agreement) | |
 | Crash state | Failing CPUs | Atomics. Stop requests arrive by NMI | |
 | Data disk and files | Storage, held by the shell | Owner | Driver threads |
@@ -483,12 +494,12 @@ interrupts start.
 and lends it through a guard. `Lock` leaves interrupts alone. It suits
 state no interrupt handler touches. `IrqLock` masks local interrupts
 before it takes the lock and restores the previous state on release, for
-state a handler on the same CPU may take. Every kernel lock today is a
-`Lock`, because handlers only count, acknowledge and queue one byte. The
-first `IrqLock` users will be wakeups sent from interrupt handlers.
+state a handler on the same CPU may take. Each CPU's run queue is an
+`IrqLock`, because the timer and keyboard handlers wake threads. Every
+other kernel lock is a `Lock`.
 
-Once threads are preemptible in v0.4, holding any lock will also disable
-preemption, so a holder cannot be switched out while others spin.
+Holding any lock disables [preemption](#preemption-and-locks), so a
+holder cannot be switched out while others spin for it.
 
 Each lock records its holder's CPU number in one atomic word, which is
 also the lock itself. It rejects the reserved free value before acquiring,
@@ -499,10 +510,9 @@ the caller with the lock's name. A lock held by another CPU is waited
 for. The kernel reads its CPU number from
 the [per-CPU block](#stacks-and-descriptors) through GS.
 
-Holders never wait for input or sleep. The keyboard wait asserts that
-interrupts are enabled, which catches `IrqLock` holders but not `Lock`
-holders. Port-pair locks cover one access, not a whole reading. The date
-still comes from two identical snapshots.
+Holders never wait for input or sleep. A thread that tries to block while
+holding either kind of lock panics. Port-pair locks cover one access, not
+a whole reading. The date still comes from two identical snapshots.
 
 The serial lock covers one formatted record, so lines from different
 CPUs stay whole. A real UART sends about one byte every 87 µs at
@@ -510,8 +520,9 @@ CPUs stay whole. A real UART sends about one byte every 87 µs at
 interrupts enabled so typing still reaches the queue.
 
 Lock order: the serial lock may be held while the heap lock is taken,
-because formatting a record may allocate. The heap, CMOS and PCI
-configuration locks are leaves. Nothing is locked while one is held.
+because formatting a record may allocate. The heap, CMOS, PCI
+configuration and run queue locks are leaves. Nothing is locked while one
+is held.
 
 ### Crash reports
 
@@ -708,9 +719,9 @@ holds the temporary release mapping, which is gone before other CPUs
 use these tables.
 
 The 64 KiB kernel stack serves only the idle loop and short jobs. The
-boot CPU keeps its 512 KiB stack for the shell. Threads in v0.4 get
-their own guarded stacks, and each CPU's stack then only runs its
-scheduler and interrupts.
+boot CPU keeps its 512 KiB stack for the shell thread. Other
+[threads](#threads) have their own guarded stacks. Once other CPUs
+schedule threads, each CPU's kernel stack runs only its idle loop.
 
 ### Jobs and wakeups
 
@@ -719,7 +730,8 @@ event is a job in its [mailbox](../src/mailbox.rs) rather than a key,
 and it waits without a deadline, so no timer runs. It announces itself
 on its [doorbell](#waking-another-cpu) before checking the mailbox. A
 sender posts a job, takes a ticket, rings and sends a fixed IPI on vector
-0xF1 if the CPU may be halted. The handler counts and acknowledges. Jobs
+0xF1 if the CPU may be halted. The handler counts and acknowledges, then
+lets the scheduler switch if a thread was woken. Jobs
 run with interrupts enabled and return one word, which the sender
 collects with its ticket. A sender waits for an answer for a bounded
 time. The boot CPU is the only sender. The mailbox lock covers posting
@@ -795,6 +807,148 @@ The owner reported that the [b0053 Dell test](#hardware-record) passed.
 The exact CPU and wakeup counts are unknown. Hardware cases still to
 test include locked x2APIC, a CPU that never arrives and a failed timer.
 
+## Threads
+
+[kernel/threads.rs](../kernel/threads.rs) runs preemptible kernel
+threads on the boot CPU. This is the first half of [step 5](ROADMAP.md#next-task).
+Other CPUs still take jobs from their mailboxes until they get run
+queues of their own. The shell is a thread. `spin` starts busy threads
+for testing, `threads` lists every thread and `stop` ends one.
+
+```
+Threads      4 of 128 slots    slice 10 ms
+ ID  CPU  State     CPU time    Runs  Preempted        Work  Name
+  1    0  running      0.039 s     133          0              shell
+  2    0  idle         1.238 s      45          0              idle
+  3    0  ready        0.814 s      98         98      115083  spin
+  4    0  ready        0.858 s      97         97      114178  spin
+```
+
+`Runs` counts switches to a thread and `Preempted` counts how often its
+slice ran out while others waited. A spin thread's `Work` counts passes
+over its own 4 KiB buffer. `waiting` means blocked without a deadline
+and `sleeping` blocked with one.
+
+### Table and stacks
+
+A thread occupies one of 128 slots in a static table. The capacity has
+no external source. It is enough for the shell, an idle thread on each
+CPU and test work. It keeps scheduling free of allocation, including in
+interrupt handlers, and lets `Memory` track mapped stacks in one word.
+Raise it when a use needs more. Each thread gets a 64-bit ID that is
+never reused, so a stale ID cannot name a later thread in the same slot.
+
+Each slot owns 128 KiB of a 4 GiB window below the CPU slots: an
+unmapped guard page, a 64 KiB stack and unmapped pages to the next slot.
+That matches the other CPUs' kernel stacks. Interrupts and the scheduler
+run on the interrupted thread's stack. A slot's stack is mapped when a
+thread first needs it and stays mapped for the next thread in that slot,
+so `memory` reports a stable `Thread stacks` count. Unmapping would need
+every CPU to flush its TLB. Return unused stacks once a TLB shootdown
+exists for [protected programs](ROADMAP.md#v050-protected-programs).
+The shell keeps the boot CPU's 512 KiB stack and its guard. A thread
+that overflows reports `Thread stack guard hit`, and every crash report
+names the running thread.
+
+### Switching
+
+`switch_stacks` pushes the callee-saved registers, saves the stack
+pointer in the thread's slot, loads the next thread's pointer and pops
+its registers. The kernel target enables no SIMD or x87 registers, so
+there is no other state to save. Programs with floating point will need
+their state saved at the user boundary. Interrupts stay masked across
+the switch. A new thread's stack starts with zeroed registers, its slot
+number and the address of the entry code, which unmasks interrupts and
+calls the thread's function. A thread cannot free the stack it runs on,
+so the next thread releases an exited one right after the switch.
+
+### Policy
+
+Each CPU that schedules owns a `Core` from [src/sched.rs](../src/sched.rs),
+behind its `IrqLock`. It holds each thread's state, a queue of ready
+threads and deadlines. Plain logic with fixed arrays keeps it testable
+on the host.
+
+- A woken thread goes to the front of the queue, and the CPU switches to
+  it on the way out of the interrupt or call that woke it. A key press
+  therefore preempts busy work at once.
+- A thread whose slice ends goes to the back. Every ready thread runs
+  within one slice for each thread ahead of it.
+- The slice is 10 ms, the PIT period on the PIC path, so both paths share
+  one granularity. It bounds fairness between busy threads, not input
+  latency. No measurement set it.
+- The idle thread runs only when nothing else is ready. It announces
+  itself on the CPU's doorbell, checks the queue and halts.
+- The timer is armed only for the earliest deadline, or for the end of a
+  slice while another thread waits. One busy thread runs without timer
+  interrupts, and an idle prompt still arms none.
+- A wakeup for a thread that is running or ready leaves a permit, and
+  its next block returns at once. Every wait rechecks, so a spare wakeup
+  is harmless and none is lost.
+
+A thread that wakes often can take most of the CPU. Others still run
+whenever it sleeps. Weighting by recent CPU time can wait until programs
+can create such load.
+
+### Preemption and locks
+
+Every lock disables preemption before it spins and enables it after
+release. The count lives in the CPU's block. One `inc` or `dec` through
+GS changes it, so the thread cannot move between finding the count and
+changing it. The count is per CPU, which equals a per-thread count
+because a switch happens only at zero. The scheduler panics otherwise.
+
+An interrupt that wants a switch sets the CPU's request flag. The handler
+acknowledges the interrupt first, then switches on exit if no lock is
+held. Otherwise the last release switches. A thread that blocks while
+holding a lock panics, and `make crash-test` checks that report.
+
+### Ownership and stopping
+
+The thread that calls `spawn` owns the new thread. Only the owner may
+stop it. The shell and idle threads have no owner and cannot be stopped.
+Stopping is cooperative. `stop` sets a request naming the thread's ID
+and wakes it. The thread sees the request at its next check, returns,
+and Rust drops everything it held. The owner waits on the slot's
+doorbell until the slot is released, then reports. It waits at most one
+second, so a thread that never checks cannot hang the shell. A spin
+thread checks after every pass. A wait does not end early for a stop
+request yet. Ending one by force needs a boundary where no kernel state
+is half-changed, which protected programs provide at the user boundary.
+
+### Still to do
+
+Step 5b gives other CPUs run queues and removes the job mailbox. A
+wakeup for a thread on another CPU already rings that CPU's doorbell and
+sends the wake IPI, but no thread lives elsewhere yet. Moving a thread
+with an active deadline needs the [clock agreement](#clock-agreement)
+policy decided first. When user mode arrives, each switch must also point
+the TSS at the next thread's stack.
+
+### Evidence
+
+Host tests drive `Core` through each rule above. A random test compares
+120,000 operations with an independent model. It checks that each thread
+is in exactly one place, that the timer is armed exactly when needed and
+that every ready thread runs within one pass. Eight deliberate bugs each
+fail a test, including a woken thread queued at the back, an ignored
+permit and an exited thread that is never released. A lock test checks
+that preemption stays disabled from before the spin until after release.
+
+`make smoke` lists the shell and idle threads, then runs two spin threads.
+Typed input arrives intact with no overflow. `flight` animates without
+input, so a sleeping thread wakes on time between slices. Both spin
+threads gain work, CPU time and preemptions. `selftest` refuses to run.
+`stop` refuses system threads, unknown IDs and IDs already stopped.
+After `stop all` the heap returns to its earlier use. A second round
+reuses the same stack slots, and the free frame count is unchanged. The
+idle prompt then arms no timer. With two CPUs, `cpus test` passes while
+both threads spin. `make usb-test` repeats the thread check from the USB
+image on eight CPUs and on the PIC path, where the PIT ends slices.
+`make crash-test` overflows a thread stack and blocks while holding a
+lock. Both reports name the fault thread. Threads have not run on the
+Dell yet.
+
 ## Hardware self-test
 
 The normal shell's `selftest` combines the checks needed for the
@@ -845,8 +999,11 @@ tell which source drifted.
 
 These checks assume the shell owns the foreground, no other work is
 scheduled on idle CPUs and heap use can be compared across the run.
-When background threads arrive, isolate test allocations and account
-for scheduled deadlines and busy CPUs before applying these verdicts.
+`selftest` therefore refuses to start while background threads exist.
+`stop all` ends the ones the shell started. Isolate test allocations
+and account for scheduled deadlines and busy CPUs before the test runs
+beside other work. The timer check arms its deadlines through the
+scheduler, which owns the CPU's timer.
 
 ### Saving reports to a USB stick
 

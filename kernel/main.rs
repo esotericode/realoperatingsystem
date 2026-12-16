@@ -24,6 +24,7 @@ mod scene;
 mod selftest;
 mod storage;
 mod sync;
+mod threads;
 mod video;
 
 use console::{Console, Ink};
@@ -98,13 +99,14 @@ pub extern "C" fn kmain() -> ! {
     let mut editor = Editor::default();
     hardware::init(&machine, &mut memory);
     cpus::bring_up();
+    threads::start(&mut memory);
     boot::enter(boot::Stage::Storage);
     let mut storage = Storage::start(&mut memory);
     storage.banner(&mut screen);
     screen.edit(&editor, false);
     boot::enter(boot::Stage::Shell);
     #[cfg(feature = "fault-tests")]
-    crash::exercise();
+    crash::exercise(&mut memory);
     let _ = writeln!(Serial, "ready");
     loop {
         match hardware::key(&mut keyboard) {
@@ -155,6 +157,7 @@ fn command(
                 ("memmap", "Inspect ranges. Try stress to test RAM"),
                 ("selftest", "Check processors, timers, memory and idle wake"),
                 ("protect", "Check page permissions and stack guards"),
+                ("threads", "List threads. Try spin N and stop ID"),
                 ("dmesg", "Boot log. Try acpi for interrupt routes"),
                 ("keytest", "Inspect keyboard events. Esc returns."),
                 ("date", "Date and time from the firmware clock"),
@@ -242,7 +245,12 @@ fn command(
             let _ = writeln!(c, "Timer IRQs   {local} local APIC, {pit} PIT");
         }
         "selftest" => {
-            if args.is_empty() {
+            if threads::workers() > 0 {
+                c.text(
+                    Ink::Error,
+                    "Stop the background threads first. Try stop all.\n",
+                );
+            } else if args.is_empty() {
                 selftest::run(c, kb, memory, machine, time);
             } else {
                 c.text(Ink::Error, "Run selftest without arguments. Esc returns.\n");
@@ -255,6 +263,9 @@ fn command(
             _ => c.text(Ink::Error, "Try cpus or cpus test.\n"),
         },
         "memory" => diagnostics::memory(c, memory),
+        "threads" => threads::report(c),
+        "spin" => spin(c, memory, args),
+        "stop" => stop(c, args),
         "protect" => memory.protection(c),
         "stress" => memory.stress(c, args),
         "memmap" => diagnostics::memmap(c, args),
@@ -304,6 +315,83 @@ fn command(
             let _ = writeln!(Serial, "flight landed");
         }
         _ => c.text(Ink::Error, "Unknown command. Try help.\n"),
+    }
+}
+
+/// Start busy threads that the shell owns.
+fn spin(c: &mut Console, memory: &mut memory::Memory, args: &str) {
+    let count = match args {
+        "" => 1,
+        n => match n.parse::<usize>() {
+            Ok(n @ 1..=threads::MAX) => n,
+            _ => {
+                let _ = writeln!(c, "Try spin or spin N, with N from 1 to {}.", threads::MAX);
+                return;
+            }
+        },
+    };
+    let mut started = alloc::vec::Vec::new();
+    let mut error = None;
+    for _ in 0..count {
+        let seed = clock::now().nanos();
+        match threads::spawn(memory, threads::Kind::Spin, threads::spin, seed) {
+            Ok(id) => started.push(id),
+            Err(e) => {
+                error = Some(e);
+                break;
+            }
+        }
+    }
+    match started.as_slice() {
+        [] => {}
+        [id] => {
+            let _ = writeln!(c, "Started spin thread {id}. Stop it with stop {id}.");
+        }
+        [first, .., last] => {
+            let _ = writeln!(
+                c,
+                "Started spin threads {first} to {last}. Stop them with stop all."
+            );
+        }
+    }
+    if let Some(e) = error {
+        fail(c, e);
+    }
+}
+
+/// Stop threads the shell started, and wait until each has released its
+/// stack and memory.
+fn stop(c: &mut Console, args: &str) {
+    let ids: alloc::vec::Vec<u64> = match args {
+        "all" => threads::owned().collect(),
+        id => match id.parse::<u64>() {
+            Ok(id) => alloc::vec![id],
+            Err(_) => {
+                c.text(
+                    Ink::Error,
+                    "Try stop ID or stop all. threads lists the IDs.\n",
+                );
+                return;
+            }
+        },
+    };
+    if ids.is_empty() {
+        c.text(Ink::Dim, "No threads to stop.\n");
+        return;
+    }
+    let mut stopped = 0;
+    for id in ids {
+        match threads::stop(id) {
+            Ok(()) => stopped += 1,
+            Err(e) => {
+                c.styled(Ink::Error, format_args!("Thread {id}: {e}\n"));
+            }
+        }
+    }
+    match stopped {
+        0 => {}
+        1 => c.text(Ink::Dim, "Stopped 1 thread.\n"),
+        n => c.styled(Ink::Dim, format_args!("Stopped {n} threads.\n")),
     }
 }
 

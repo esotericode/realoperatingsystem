@@ -1,14 +1,14 @@
 //! Boot processor on a PC platform. The shell runs on the boot CPU, which
-//! IRQ1 targets. The foreground is the only consumer of the keyboard queue
-//! and IRQ1 is its only producer. Other CPUs only run jobs.
-use crate::sync::{Local, Lock};
+//! IRQ1 targets. The shell thread is the only consumer of the keyboard
+//! queue and IRQ1 is its only producer. Other CPUs only run jobs.
+use crate::{sync::Lock, threads};
 use core::{
     arch::{asm, global_asm},
     fmt,
     sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering::*},
     time::Duration,
 };
-use realos::{clock::Instant, lock::Cpu};
+use realos::{clock::Instant, wait::Doorbell};
 
 global_asm!(include_str!("irq.S"));
 
@@ -91,8 +91,10 @@ pub fn halt() -> ! {
 
 // On the APIC path the local timer wakes the CPU at each deadline and
 // the PIT stays stopped. The PIC diagnostic path keeps the PIT's periodic
-// interrupt. Either interrupt only wakes the CPU. Time comes from
-// crate::clock and the wait decides what a wakeup means.
+// interrupt. Either interrupt only lets the scheduler look at the clock:
+// time comes from crate::clock, and the scheduler and each wait decide
+// what a wakeup means. Every handler acknowledges its interrupt before
+// threads::interrupt_exit, which may switch threads.
 static TICKS: AtomicU64 = AtomicU64::new(0);
 static LOCAL_TICKS: AtomicU64 = AtomicU64::new(0);
 const TICK_HZ: u64 = 100;
@@ -100,24 +102,29 @@ const TICK_HZ: u64 = 100;
 #[unsafe(no_mangle)]
 extern "C" fn timer_interrupt() {
     TICKS.fetch_add(1, Relaxed);
+    threads::tick();
     if !crate::apic::acknowledge() {
         out(0x20, 0x20);
     }
+    threads::interrupt_exit();
 }
 
 #[unsafe(no_mangle)]
 extern "C" fn local_timer_interrupt() {
     LOCAL_TICKS.fetch_add(1, Relaxed);
     crate::cpus::this().timer.fetch_add(1, Relaxed);
+    threads::tick();
     crate::apic::acknowledge();
+    threads::interrupt_exit();
 }
 
-/// Another CPU posted work. The interrupt only ends a halt, and the woken
-/// CPU's wait loop finds the work.
+/// Another CPU posted work or woke a thread here. The interrupt only ends
+/// a halt, and the woken CPU's wait loop or scheduler finds the work.
 #[unsafe(no_mangle)]
 extern "C" fn wake_interrupt() {
     crate::cpus::this().wakes.fetch_add(1, Relaxed);
     crate::apic::acknowledge();
+    threads::interrupt_exit();
 }
 
 /// Timer interrupts handled since boot, on every CPU: local APIC, then PIT.
@@ -140,6 +147,9 @@ static QUEUE: [AtomicU8; 256] = [const { AtomicU8::new(0) }; 256];
 static HEAD: AtomicU8 = AtomicU8::new(0);
 static TAIL: AtomicU8 = AtomicU8::new(0);
 pub static DROPPED: AtomicU64 = AtomicU64::new(0);
+// The thread waiting for a scan code. It registers before checking the
+// queue, and IRQ1 wakes it after queuing one.
+static READER: Doorbell = Doorbell::new();
 
 // The standalone check polls with IF clear. The shell reads only in IRQ1.
 pub fn read_keyboard() -> Option<u8> {
@@ -161,64 +171,47 @@ extern "C" fn keyboard_interrupt() {
             QUEUE[head as usize].store(byte, Relaxed);
             HEAD.store(head.wrapping_add(1), Release);
         }
+        if let Some(reader) = READER.ring() {
+            threads::wake(reader as usize);
+        }
     }
     if !crate::apic::acknowledge() {
         out(0x20, 0x20);
     }
+    threads::interrupt_exit();
 }
 
-/// The primitives of realos::wait on the boot CPU. IRQ1 is routed to the
-/// boot CPU, where the shell also runs, so masking interrupts covers the
-/// queue check and the decision to halt. Other CPUs' jobs use a
-/// realos::wait::Doorbell instead, in crate::cpus.
-#[derive(Default)]
-struct BootCpu {
-    halted: bool,
-}
-impl realos::wait::Idle for BootCpu {
-    type Event = u8;
-    fn take(&mut self) -> Option<u8> {
-        let tail = TAIL.load(Relaxed);
-        if tail == HEAD.load(Acquire) {
-            return None;
-        }
-        let value = QUEUE[tail as usize].load(Relaxed);
-        TAIL.store(tail.wrapping_add(1), Release);
-        Some(value)
+// The oldest queued scan code.
+fn take_byte() -> Option<u8> {
+    let tail = TAIL.load(Relaxed);
+    if tail == HEAD.load(Acquire) {
+        return None;
     }
-    fn now(&mut self) -> Instant {
-        crate::clock::now()
-    }
-    fn arm(&mut self, deadline: Instant, now: Instant) {
-        crate::apic::arm(deadline, now);
-    }
-    fn disarm(&mut self) {
-        crate::apic::disarm();
-    }
-    fn halt(&mut self) {
-        self.halted = true;
-        // STI delays interrupt delivery until after HLT, closing the
-        // lost-wakeup window. The handler runs, then CLI masks again.
-        // SAFETY: ring 0. Only the timer and keyboard are unmasked.
-        unsafe { asm!("sti", "hlt", "cli", options(nostack)) }
-    }
+    let value = QUEUE[tail as usize].load(Relaxed);
+    TAIL.store(tail.wrapping_add(1), Release);
+    Some(value)
 }
 
-/// The next scan code, or None once the clock reaches `until`. Sleeps
-/// between interrupts. Without a deadline no timer is armed. Call with
-/// interrupts enabled, which is how the shell always runs.
+/// The next scan code, or None once the clock reaches `until`. The
+/// thread sleeps between interrupts. Without a deadline no timer is
+/// armed. Call with interrupts enabled, which is how the shell runs.
 pub fn byte(until: Option<Instant>) -> Option<u8> {
-    wait_byte(&mut BootCpu::default(), until)
+    wait_byte(until).0
 }
 
-fn wait_byte(cpu: &mut BootCpu, until: Option<Instant>) -> Option<u8> {
-    // Masking and unmasking are compiler barriers for the queue accesses.
-    assert!(Local::mask(), "wait with interrupts masked");
-    let result = realos::wait::next(cpu, until);
-    // A timer interrupt raised before disarm arrives here and only wakes
-    // the CPU.
-    Local::restore(true);
-    result
+// Also whether the thread slept. A thread on another CPU could not see
+// IRQ1's wakeup, so only the shell on the boot CPU reads.
+fn wait_byte(until: Option<Instant>) -> (Option<u8>, bool) {
+    threads::wait(until, || {
+        if let Some(me) = threads::current() {
+            READER.listen(me as u32);
+        }
+        let byte = take_byte();
+        if byte.is_some() {
+            READER.quiet();
+        }
+        byte
+    })
 }
 
 // CMOS RAM index and data ports. Index bit 7 masks NMI on PCs and the
@@ -314,13 +307,15 @@ pub fn key(kb: &mut realos::Keyboard) -> realos::Key {
     idle_key(kb).0
 }
 
-/// Also tell the hardware test whether this wait actually halted.
+/// Also tell the hardware test whether the shell slept while it waited.
 /// A queued key alone gives no evidence of waking from idle.
 pub fn idle_key(kb: &mut realos::Keyboard) -> (realos::Key, bool) {
-    let mut cpu = BootCpu::default();
+    let mut slept = false;
     loop {
-        if let Some(key) = wait_byte(&mut cpu, None).and_then(|b| kb.decode(b)) {
-            return (key, cpu.halted);
+        let (byte, blocked) = wait_byte(None);
+        slept |= blocked;
+        if let Some(key) = byte.and_then(|b| kb.decode(b)) {
+            return (key, slept);
         }
     }
 }

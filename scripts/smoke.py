@@ -314,11 +314,94 @@ def heap_used(vm):
 
 def frame_use(text):
     """Free, managed and fixed frames from the last memory status in text:
-    the heap's and other CPUs' stacks, which stay mapped until shutdown."""
+    the heap's, other CPUs' stacks and thread stacks, which stay mapped
+    until shutdown."""
     free, managed = map(int, re.findall(r"4 KiB frames +(\d+) free / (\d+) managed", text)[-1])
     heap = int(re.findall(r"Kernel heap +\d+ KiB used / (\d+) MiB reserved", text)[-1])
     stacks = re.findall(r"CPU stacks +\d+ CPUs, (\d+) frames", text)
-    return free, managed, heap * 256 + int(stacks[-1] if stacks else 0)
+    threads = re.findall(r"Thread stacks +\d+ slots, (\d+) frames", text)
+    return free, managed, heap * 256 + sum(int(found[-1]) for found in (stacks, threads) if found)
+
+
+THREAD_ROW = re.compile(
+    r"^ *(\d+) +(\d+)  (\S+) +(\d+)\.(\d{3}) s +(\d+) +(\d+) +(\d*) +(\S+)$", re.M)
+
+
+def thread_table(vm):
+    """Each listed thread by ID, in table order."""
+    offset = len(vm.log())
+    vm.command("threads", "slice 10 ms")
+    vm.command("echo listed", "\nlisted\n")
+    text = vm.log()[offset:].split("$ echo listed")[0]
+    rows = {int(m[1]): {"cpu": int(m[2]), "state": m[3], "time": int(m[4]) + int(m[5]) / 1000,
+                        "runs": int(m[6]), "preempted": int(m[7]), "work": int(m[8] or 0),
+                        "name": m[9]}
+            for m in THREAD_ROW.finditer(text)}
+    assert int(re.search(r"Threads +(\d+) of 128 slots", text)[1]) == len(rows), text
+    return rows
+
+
+def thread_stacks(vm):
+    """Free frames and the thread stack line of the memory command."""
+    offset = len(vm.log())
+    vm.command("memory", "MiB reserved")
+    vm.until("frames\n", offset)
+    text = vm.log()[offset:]
+    free = int(re.findall(r"4 KiB frames +(\d+) free", text)[-1])
+    return free, re.findall(r"Thread stacks +\d+ slots, \d+ frames", text)[-1]
+
+
+def threads(vm, wake="Local APIC one-shot"):
+    """Busy threads share the boot CPU with the shell, which keeps every key.
+    Each runnable thread progresses, a sleeping thread wakes on time, and a
+    stopped thread gives back its heap memory and its stack slot."""
+    rows = thread_table(vm)
+    assert [(r["name"], r["state"], r["cpu"]) for r in rows.values()] == [
+        ("shell", "running", 0), ("idle", "idle", 0)], rows
+    shell, idle = rows
+    assert f"[threads] shell is thread {shell}, idle thread {idle} on CPU 0" in vm.log()
+    vm.command(f"stop {idle}", "That is a system thread.")
+    vm.command("stop 999999", "No such thread.")
+    vm.command("stop all", "No threads to stop.")
+    vm.command("spin 0", "Try spin or spin N")
+    heap = heap_used(vm)
+    offset = len(vm.log())
+    vm.command("spin 2", "Stop them with stop all.")
+    first, second = map(int, re.search(r"Started spin threads (\d+) to (\d+)\.",
+                                       vm.log()[offset:]).groups())
+    before = thread_table(vm)
+    vm.type_fast("echo typed while two threads spin\n")
+    vm.until("\ntyped while two threads spin\n", offset)
+    vm.command("about", "Keyboard queue overflows: 0")
+    vm.command("selftest", "Stop the background threads first.")
+    # Frames advance only if the shell's deadline wakes it between slices.
+    flight_without_typing(vm, "spin-flight")
+    time.sleep(.5)
+    after = thread_table(vm)
+    for n in (first, second):
+        assert after[n]["name"] == "spin" and after[n]["state"] == "ready", after
+        for column in ("work", "time", "runs", "preempted"):
+            assert after[n][column] > before[n][column], (n, column, before, after)
+    assert after[shell]["state"] == "running" and after[idle]["state"] == "idle", after
+    assert heap_used(vm) > heap, "spin threads hold no memory"
+    free, stacks = thread_stacks(vm)
+    vm.command(f"stop {first}", "Stopped 1 thread.")
+    assert set(thread_table(vm)) == {shell, idle, second}
+    vm.command(f"stop {first}", "No such thread.")
+    vm.command("stop all", "Stopped 1 thread.")
+    assert set(thread_table(vm)) == {shell, idle}
+    assert heap_used(vm) == heap, "a stopped thread kept heap memory"
+    # The next threads reuse the stopped threads' slots and stacks.
+    offset = len(vm.log())
+    vm.command("spin 2", "Stop them with stop all.")
+    assert f"Started spin threads {second + 1} to {second + 2}." in vm.log()[offset:]
+    vm.command("stop all", "Stopped 2 threads.")
+    assert thread_stacks(vm) == (free, stacks), "thread stacks were not reused"
+    assert heap_used(vm) == heap
+    if wake:
+        idle_without_timer(vm, wake)
+    print(f"Threads passed: typing, flight and progress with 2 busy threads, "
+          f"stop, release and reuse ({stacks})", flush=True)
 
 
 def protections(vm):
@@ -522,6 +605,12 @@ def processors(cpus, label, accel="tcg", qemu_args=()):
         idle_without_timer(vm, "Local APIC")
         if cpus == 2 or accel == "kvm":
             selftest(vm, cpus)
+        if cpus == 2:
+            # Jobs on the other CPU and the boot CPU's share still finish
+            # while busy threads take turns with the shell.
+            vm.command("spin 2", "Stop them with stop all.")
+            vm.command("cpus test", "Sharing checks passed.", timeout=60)
+            vm.command("stop all", "Stopped 2 threads.")
         print(f"{cpus} CPUs online under {accel.upper()} ({label}): tagged work, IPI wakeups, "
               "TSC agreement, lock, heap and stack accounting passed", flush=True)
     finally:
@@ -578,8 +667,9 @@ def test(vm):
     print("Line editing, history, error recovery, help and timer passed", flush=True)
 
     vm.command("clear")
-    vm.command("dmesg", "[15] Interactive shell")
+    vm.command("dmesg", "[16] Interactive shell")
     assert "[02] Processor check" in vm.log() and "[08] Clock calibration" in vm.log()
+    assert "[14] Thread scheduler" in vm.log()
     assert "[smp] the boot CPU is the only one" in vm.log()
     vm.command("disk", "No data disk. Files stay in RAM.")
     check_cpu(vm, "HPET")
@@ -675,6 +765,7 @@ def test(vm):
     files(vm)
     directories(vm)
     print("Long input, scrolling, clear and continued typing passed", flush=True)
+    threads(vm)
 
 
 VERSION = (TARGET / "realos.img").resolve().stem.removeprefix("RealOS-v")

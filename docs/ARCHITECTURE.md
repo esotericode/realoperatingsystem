@@ -341,11 +341,12 @@ and matching symbols as the workspace expands to include applications.
 | --- | --- | --- |
 | UEFI, Limine and one kernel ELF | Keep. Plan processor handoff and retain boot module data safely. | v0.3 and v0.5 |
 | TSC clock and local APIC deadline wakeups | Keep. Give each CPU its own timer and validate TSC agreement before CPU migration. The periodic PIT remains only on the PIC diagnostic path. | v0.3 |
-| Wait loop that masks interrupts and halts | Keep its rule: register the wakeup under the lock, then sleep and check again. A doorbell covers producers on other CPUs. Blocking becomes a scheduler call, and arming adds to a per-CPU timer queue. | v0.4 |
+| Wait loop that masks interrupts and blocks the calling thread | Keep its rule: register the wakeup under the lock, then sleep and check again. A doorbell covers producers on other CPUs. Blocking is a scheduler call and arming sets the thread's deadline in its CPU's scheduler, on the boot CPU today. | v0.4 |
 | Per-CPU descriptors, blocks and guarded stacks, an owned frame pool and an elected crash reporter that stops other CPUs by NMI | Keep. Free a CPU's stacks only once CPUs can go offline. Add `swapgs` at the user boundary. | v0.5 |
-| Each CPU's 64 KiB kernel stack runs its idle loop and jobs | Keep for the scheduler and interrupts once threads have their own stacks. | v0.4 |
-| One job slot per CPU, posted by the boot CPU | Temporary. Run queues replace it, woken by the same doorbell and IPI. | v0.4 |
-| Spinlocks that record their holder and panic when the holder takes them again | Keep. Disable preemption while a lock is held once threads are preemptible. | v0.4 |
+| Each other CPU's 64 KiB kernel stack runs its idle loop and jobs | Keep for that CPU's idle loop once it schedules threads. | v0.4 |
+| Kernel threads on the boot CPU: 128 slots, stacks kept mapped for reuse, cooperative stop by the owner | Keep the table, ownership and policy. Schedule on every CPU next. Return unused stacks once TLB shootdown exists. Weight turns by recent CPU time once programs can load the CPU. | v0.4 and v0.5 |
+| One job slot per other CPU, posted by the boot CPU | Temporary. Run queues replace it, woken by the same doorbell and IPI, as the boot CPU's already are. | v0.4 |
+| Spinlocks that record their holder, panic when the holder takes them again and hold off preemption | Keep. Add sleeping locks for long holds in thread context. | v0.4 |
 | A boot check that CPUs agree on the TSC, reported but not enforced | Decide on offsets or pinning before threads move between CPUs. | v0.4 |
 | Kernel page tables and guards | Keep. Add shared mapping rules, invalidation and process address spaces. | v0.3 through v0.5 |
 | APIC routes, PIC fallback and keyboard queue | Keep diagnostics. Add safe wakeups and device-independent events. | v0.4 through v0.6 |
@@ -385,9 +386,11 @@ adoption. Record the reason when a decision changes.
 | 2026-12-15 | Owner | Make RealOS fast, responsive and efficient. Measure for a purpose, such as catching a regression or investigating something that feels sluggish. Don't spend development time chasing arbitrary benchmark numbers. |
 | 2026-12-15 | Owner | Step 9's experimental user-space editor validates the architecture. Where practical it evolves into the everyday editor of step 13 instead of being rewritten. |
 | 2026-12-15 | Interim | Keep third-party code permissive pending a project license. |
-| 2026-12-15 | Proposed | Use Limine for secondary CPU startup after validating the handoff. Validated in QEMU on 2026-12-16 with one to 14 CPUs. Adopt once the Dell starts its CPUs. |
+| 2026-12-15 | Proposed | Use Limine for secondary CPU startup after validating the handoff. Validated in QEMU on 2026-12-16 with one to 14 CPUs. Adopt once the Dell starts its CPUs. The owner's b0053 report on 2026-12-16 says every selftest check passed, including CPU startup. |
 | 2026-12-16 | Proposed | Ask Limine to enable x2APIC, so firmware that locks x2APIC can still boot. QEMU now runs x2APIC, and xAPIC keeps a test of its own. |
 | 2026-12-16 | Proposed | Release other CPUs before clock calibration so they halt in RealOS instead of polling in Limine. The hardware report and the PIC shell leave them parked. |
+| 2026-12-16 | Proposed | Stop kernel threads cooperatively. Only the thread that started one may ask it to stop. The thread returns and drops what it holds, and its owner waits a bounded time. Forced termination waits for the user boundary of protected programs, where no kernel state is half-changed. |
+| 2026-12-16 | Proposed | Run a woken thread before busy ones and give busy threads 10 ms turns. Input preempts work at once, and the timer runs only for deadlines and contended slices. Revisit when programs can wake often enough to starve others of a fair share. |
 | 2026-12-15 | Proposed | Use FAT32 for EFI and evaluate a native copy-on-write filesystem alongside existing options for data. |
 | 2026-12-15 | Proposed | Port an existing AML interpreter to limit firmware maintenance. |
 

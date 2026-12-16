@@ -4,7 +4,7 @@ import subprocess
 import time
 
 from smoke import (Machine, TARGET, flight_without_typing, frame_use, idle_without_timer,
-                   protections, selftest)
+                   protections, selftest, threads)
 from usb_image import OUTPUT
 
 MINT = bytes.fromhex("72edcf")
@@ -85,6 +85,8 @@ def shell(vm, legacy):
     flight_without_typing(vm, "usb-pic-flight" if legacy else "usb-apic-flight")
     if not legacy:
         idle_without_timer(vm, "Local APIC one-shot")
+    # The PIT's periodic tick ends slices on the PIC path.
+    threads(vm, None if legacy else "Local APIC one-shot")
     print(f"{'PIC' if legacy else 'APIC'} shell passed with {managed} managed frames", flush=True)
 
 

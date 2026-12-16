@@ -6,7 +6,9 @@ it for everyday work. We want a responsive desktop where applications
 run side by side and a crash in one leaves the others running.
 
 **Today** RealOS boots through UEFI to a text console. The shell can
-send work to each processor that passes its startup checks.
+send work to each processor that passes its startup checks. On the boot
+CPU, the shell is one of several kernel threads that take turns, and a
+key press reaches it at once even while other threads are busy.
 Write a note, type `sky` to see the mountain observatory or try `flight`
 to fly through the stars. The shell and editor still run inside the kernel.
 
@@ -35,7 +37,7 @@ on the kernel heap and live in directories. `make drive-run` shows RealOS
 reading a virtual drive's partition table without writing to it.
 
 **Where we're going.** The [roadmap](docs/ROADMAP.md) continues with
-threads and scheduling across the cores. The first
+scheduling threads across all the cores. The first
 [protected programs](docs/ARCHITECTURE.md#programs-and-the-system-interface)
 will load from memory so we can try them before choosing a filesystem.
 An early test will run the editor, a calculation and a moving star field
@@ -66,6 +68,10 @@ Type `shutdown` and press Y to power off the guest and close QEMU.
 To watch several processors, run `REALOS_CPUS=4 make run`, then type
 `cpus` and `cpus test`.
 
+To watch threads take turns, type `spin 2`, then `threads` a few times.
+Each busy thread's work and CPU time grow while you type. Try `flight`
+too. Type `stop all` to end them.
+
 To keep notes between runs, use `make disk-run` instead. The first time,
 type `format` and press Y to prepare the empty disk. See
 [Keep notes on a virtual disk](#keep-notes-on-a-virtual-disk).
@@ -91,9 +97,12 @@ type `format` and press Y to prepare the empty disk. See
 | `acpi` | See the CPU count, interrupt controllers, firmware routes and active controller. `Wake timer` names what wakes the CPU, and `Timer IRQs` counts its interrupts. |
 | `cpus` | Count the CPUs ACPI enables, Limine started and RealOS runs, then see each CPU's timer interrupts, wakeups, jobs and state. |
 | `cpus test` | Check the lock, heap and clocks on all online CPUs and wake each idle CPU 100 times. |
-| `selftest` | Check CPU startup, timer delivery, memory, sharing, wakeups and time through idle. Press Space when prompted and Esc to return. |
-| `protect` | Check active kernel page permissions and the guards around every CPU's stacks and the heap. |
-| `memory` | Compare boot-time ranges, free 4 KiB frames, allocator overhead and kernel heap use. |
+| `selftest` | Check CPU startup, timer delivery, memory, sharing, wakeups and time through idle. Press Space when prompted and Esc to return. Stop background threads first. |
+| `protect` | Check active kernel page permissions and the guards around every CPU's and thread's stacks and the heap. |
+| `memory` | Compare boot-time ranges, free 4 KiB frames, allocator overhead, kernel heap use and the frames behind CPU and thread stacks. |
+| `threads` | List every thread: its CPU, state, CPU time, how often it ran and was preempted, and its name. |
+| `spin 2` | Start busy threads that the shell owns. Each counts passes over its own 4 KiB buffer as work. Omit the count for one. |
+| `stop 3` | Stop a thread the shell started and wait until it releases its memory. `stop all` stops all of them. |
 | `stress 256` | Write and check two patterns across 1 MiB of scratch RAM, then release it. Use 1–256 pages or omit the count for 64. |
 | `memmap 2` | Inspect the second page of physical address ranges. Start with `memmap`. |
 | `display` | Inspect the framebuffer, color shifts and text cell size. |
@@ -274,11 +283,11 @@ make -j1 check smoke crash-test usb-test
 | `make run ACCEL=kvm RESOLUTION=1920x1080` | Try hardware virtualization and a larger display on a KVM host. |
 | `make usb-image` | Build and check a 128 MiB GPT image with a FAT32 EFI system partition at `target/RealOS-v*.raw`. |
 | `make usb-run` | Boot this image through an emulated xHCI controller in QEMU. |
-| `make usb-test` | Test the report and normal shell with eight virtual CPUs, all online in the shell, the PIC shell with one, polled input with HPET and PIT removed, and the report with neither timer nor keyboard. Run `selftest` with a simulated Space press in both shells. Check that `flight` advances without input and that the normal shell arms no timer while idle. |
-| `make test` | Run processor, clock, wake timer, wait, lock, crash election, job mailbox, ACPI, frame allocator, heap, paging, keyboard, path, file, editor, PCI, NVMe, partition table and disk format tests on the host. |
+| `make usb-test` | Test the report and normal shell with eight virtual CPUs, all online in the shell, the PIC shell with one, polled input with HPET and PIT removed, and the report with neither timer nor keyboard. Run `selftest` with a simulated Space press in both shells. Check that `flight` advances without input and that the normal shell arms no timer while idle. Repeat the thread check in both shells. |
+| `make test` | Run processor, clock, wake timer, wait, lock, scheduler, crash election, job mailbox, ACPI, frame allocator, heap, paging, keyboard, path, file, editor, PCI, NVMe, partition table and disk format tests on the host. |
 | `make check` | Run those tests, Rust formatting checks and Clippy on host and kernel code. |
-| `make smoke` | Exercise the shell, hardware probes, files and directories, including a note larger than 4 KiB, through QEMU keyboard events, screen captures and the serial log. Compare elapsed time to the host on HPET and PIT boots. Check that an idle prompt arms no timer, boot without a PIT and try the TSC deadline under KVM when `/dev/kvm` is available. Bring two, four and eight CPUs online, one guest in xAPIC mode and eight CPUs under KVM when available, and run `cpus test` on each. Run `selftest` on two CPUs and under KVM when available. Test the calendar clock around leap-day midnight. Restart the guest four times in two machines and check each fresh session. Power off q35 and i440fx guests from firmware ACPI mode and from legacy mode. Then run the cold-boot test on a disposable NVMe disk in separate QEMU processes. It covers failed writes, damaged saves and disks RealOS must leave alone. Finally, list the partitions of four read-only drives beside a data disk and check that none changed. |
-| `make crash-test` | Check 21 failure cases in disposable VMs, including a missing TSC, unavailable calibration, a silent local timer, a PIC shell without a PIT, stack overflow, a double fault and a second failure after a report. Four-CPU cases fail on the boot CPU and on another CPU, stop the others by NMI and report a CPU that ignores it. Four more guests check how `cpus test` and `selftest` report damaged blocks, missing clock samples, skewed clocks and partial CPU startup. Requires GNU addr2line, nm and readelf. |
+| `make smoke` | Exercise the shell, hardware probes, files and directories, including a note larger than 4 KiB, through QEMU keyboard events, screen captures and the serial log. Compare elapsed time to the host on HPET and PIT boots. Check that an idle prompt arms no timer, boot without a PIT and try the TSC deadline under KVM when `/dev/kvm` is available. Bring two, four and eight CPUs online, one guest in xAPIC mode and eight CPUs under KVM when available, and run `cpus test` on each. Run `selftest` on two CPUs and under KVM when available. Run two busy threads beside the shell, type, fly and stop them, then check that their memory and stack slots return. Pass `cpus test` on two CPUs while threads spin. Test the calendar clock around leap-day midnight. Restart the guest four times in two machines and check each fresh session. Power off q35 and i440fx guests from firmware ACPI mode and from legacy mode. Then run the cold-boot test on a disposable NVMe disk in separate QEMU processes. It covers failed writes, damaged saves and disks RealOS must leave alone. Finally, list the partitions of four read-only drives beside a data disk and check that none changed. |
+| `make crash-test` | Check 23 failure cases in disposable VMs, including a missing TSC, unavailable calibration, a silent local timer, a PIC shell without a PIT, kernel and thread stack overflows, a thread that sleeps holding a lock, a double fault and a second failure after a report. Four-CPU cases fail on the boot CPU and on another CPU, stop the others by NMI and report a CPU that ignores it. Four more guests check how `cpus test` and `selftest` report damaged blocks, missing clock samples, skewed clocks and partial CPU startup. Requires GNU addr2line, nm and readelf. |
 
 The ordinary image requests 1280×720. `RESOLUTION` changes this request
 only for the ordinary image. [scripts/qemu](scripts/qemu) accepts `ACCEL`,
@@ -329,8 +338,12 @@ REALOS_USB=1 REALOS_IMAGE=target/RealOS-v0.2.1-b0053.raw scripts/qemu -serial st
   and decodes clock readings. `src/wait.rs` sleeps until a key or a
   deadline without losing a wakeup. No timer runs while the prompt waits
   for a key. The PIT ticks only on the legacy PIC path.
-- `src/lock.rs` provides the spinlocks that guard the heap, serial output
-  and device port pairs. `src/stop.rs` elects one CPU to report a crash
+- `kernel/threads.rs` runs kernel threads on the boot CPU, each with its
+  own guarded stack, and switches between them on timer and keyboard
+  interrupts. `src/sched.rs` decides which thread runs next and when the
+  timer must fire. See [threads](docs/DESIGN.md#threads).
+- `src/lock.rs` provides the spinlocks that guard the heap, serial output,
+  run queues and device port pairs. Holding one keeps the thread on its CPU. `src/stop.rs` elects one CPU to report a crash
   and bounds its wait for the others. See [sharing](docs/DESIGN.md#sharing).
 - `kernel/cpus.rs` releases the CPUs Limine started, keeps each CPU's
   block and runs jobs on idle CPUs. `src/mailbox.rs` passes a job and its

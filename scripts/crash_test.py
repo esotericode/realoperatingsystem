@@ -10,7 +10,14 @@ ROOT = TARGET / "diagnostics"
 ELF = ROOT / "x86_64-unknown-none/release/realos"
 CASES = {
     "page": ("Page fault    /    vector 14", "Failed to read", "0x0000000000000000   (CR2)"),
-    "stack": ("Kernel stack guard hit", "Failed to write", "Page fault (IST 2)"),
+    "stack": ("Kernel stack guard hit", "Failed to write", "Page fault (IST 2)",
+              "Thread    1 (shell)"),
+    # A thread overflows its stack once the shell waits for a key.
+    "thread-stack": ("Thread stack guard hit", "Failed to write", "Page fault (IST 2)",
+                     "Thread    3 (fault)"),
+    # A thread may not sleep while it holds a lock.
+    "thread-lock": ("Rust kernel panic", "a thread blocked while holding a lock",
+                    "kernel/threads.rs", "Thread    3 (fault)"),
     "double": ("Double fault    /    vector 8", "Double fault (IST 1)", "Last CR2"),
     "write": ("Failed to write memory. Permission denied.", "Page fault (IST 2)"),
     "tables": ("Failed to write memory. Permission denied.", "Page fault (IST 2)"),
@@ -21,7 +28,7 @@ CASES = {
     "invalid": ("Invalid instruction    /    vector 6", "could not execute"),
     "early": ("Rust kernel panic", "Console has not started yet", "kernel/crash.rs"),
     "panic": ("Rust kernel panic", "Diagnostic test panic", "kernel/crash.rs",
-              "CPU       0 of 4    /    other CPUs stopped: 3"),
+              "CPU       0 of 4    /    other CPUs stopped: 3", "Thread    1 (shell)"),
     # The last of four CPUs fails while the boot CPU waits for a key.
     "cpu-panic": ("Rust kernel panic", "Diagnostic test panic on another CPU",
                   "CPU       3 of 4    /    other CPUs stopped: 3"),
@@ -79,16 +86,21 @@ def check_report(case, image, elf, machine, stage, expected, qemu_args=(), cpus=
         notes = subprocess.check_output(["readelf", "-n", elf], text=True)
         digest = re.search(r"Build ID: ([0-9a-f]{16})", notes)[1]
         assert digest in report, "crash report has the wrong build ID"
+        if case == "thread-stack":
+            # The guard below thread slot 2: the shell is slot 0, idle slot 1.
+            bottom = 0xffff_fffd_0000_0000 + 2 * 128 * 1024 + 4096
+            assert f"Address   {bottom - 8:#018x}" in report, report
         if case in ("stack", "write", "tables"):
             symbols = subprocess.check_output(["nm", "-n", elf], text=True)
             name, delta = {"stack": ("kernel_bottom", -8), "write": ("text_start", 0),
                            "tables": ("tables_start", 0)}[case]
             symbol = re.search(r"^([0-9a-f]+) . " + name + "$", symbols, re.M)[1]
             assert f"Address   {int(symbol, 16) + delta:#018x}" in report, report
-        if case in ("page", "invalid", "stack", "write", "tables", "alias"):
+        if case in ("page", "invalid", "stack", "write", "tables", "alias", "thread-stack"):
             rip = re.search(r"RIP  (0x[0-9a-f]{16})", report)[1]
             location = subprocess.check_output(["addr2line", "-e", elf, rip], text=True).strip()
-            assert "kernel/crash.rs:" in location, location
+            source = "kernel/threads.rs:" if case.startswith("thread") else "kernel/crash.rs:"
+            assert source in location, location
             print(f"{case} at {rip} ({location})", flush=True)
         if case in ("second", "cpu-panic", "deaf", "nmi"):
             # Only one CPU reports, even when several fail or receive an NMI.
